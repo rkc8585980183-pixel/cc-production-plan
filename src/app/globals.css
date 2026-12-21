@@ -2,7 +2,128 @@
 @tailwind components;
 @tailwind utilities;
 
+:root,
+[data-theme="dark"] {
+  --bg-canvas: #140f0c;
+  --bg-sidebar: #1c130e;
+  --bg-header: #16100c;
+  --bg-card: #1d1612;
+  --bg-card-hover: #241b16;
+  --bg-subtle: #241b15;
+  --bg-input: #17120e;
+  --bg-banner: rgba(68, 36, 15, 0.42);
+  --border-color: #34261e;
+  --border-banner: #6b3818;
+  --text-primary: #fdf7f2;
+  --text-secondary: #c9b5a6;
+  --text-muted: #937d6e;
+  --text-section: #a9866c;
+  --accent: #ea6f17;
+  --accent-hover: #d45e0d;
+  --accent-soft: rgba(234, 111, 23, 0.16);
+  --accent-text: #ff9a52;
+  --live-bg: rgba(16, 185, 129, 0.14);
+  --live-text: #34d399;
+  --live-border: rgba(16, 185, 129, 0.35);
+}
+
+[data-theme="light"] {
+  --bg-canvas: #f7f4f0;
+  --bg-sidebar: #ffffff;
+  --bg-header: #ffffff;
+  --bg-card: #ffffff;
+  --bg-card-hover: #faf7f3;
+  --bg-subtle: #f3ede6;
+  --bg-input: #ffffff;
+  --bg-banner: #fff7ed;
+  --border-color: #e6dcd1;
+  --border-banner: #fdba74;
+  --text-primary: #1e1610;
+  --text-secondary: #5c4b3f;
+  --text-muted: #7f6c5e;
+  --text-section: #9a7558;
+  --accent: #ea6f17;
+  --accent-hover: #d45e0d;
+  --accent-soft: rgba(234, 111, 23, 0.12);
+  --accent-text: #c2410c;
+  --live-bg: #ecfdf5;
+  --live-text: #047857;
+  --live-border: #a7f3d0;
+}
+
 body {
-  background-color: #f8fafc;
-  color: #0f172a;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.pp-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+}
+
+.pp-subtle {
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+}
+
+.pp-input {
+  background-color: var(--bg-input);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+}
+
+.pp-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(234, 111, 23, 0.2);
+}
+
+.pp-banner {
+  background: linear-gradient(135deg, var(--bg-banner), var(--bg-card));
+  border: 1px solid var(--border-banner);
+}
+
+.pp-btn-primary {
+  background-color: var(--accent);
+  color: #ffffff;
+  transition: background-color 0.15s ease, transform 0.1s ease;
+}
+
+.pp-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+
+.pp-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pp-btn-secondary {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+}
+
+.pp-btn-secondary:hover:not(:disabled) {
+  background-color: var(--bg-card-hover);
+}
+
+.pp-table thead {
+  background-color: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.pp-table tr {
+  border-color: var(--border-color);
+}
+
+.pp-table tbody tr:hover {
+  background-color: var(--bg-card-hover);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
