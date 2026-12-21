@@ -52,6 +52,8 @@ import {
 } from "@/lib/excel-engine";
 
 const STORAGE_KEY_PREFIX = "bakery_po_draft_";
+const EXPORT_PREFS_KEY = "bakery_po_export_selected_depts_v1";
+const DEFAULT_EXPORT_NAMES = new Set(["classic", "bakery", "dessert"]);
 
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
@@ -110,10 +112,54 @@ export default function AppPage() {
   });
 
   const [activeExportDept, setActiveExportDept] = useState<string>("Bakery");
+  const [selectedExportDepts, setSelectedExportDepts] = useState<string[]>([]);
+  const [exportPrefsLoaded, setExportPrefsLoaded] = useState(false);
+
+  // Move Dispatch Item permanently modal state
+  const [movingDispatchItem, setMovingDispatchItem] = useState<{
+    itemName: string;
+    department_id: string;
+    category: string;
+    unit: string;
+    qty: number;
+  } | null>(null);
 
   const isSuperAdmin = profile?.role === "super_admin";
   const isAdmin = profile?.role === "admin" || isSuperAdmin;
   const isViewer = profile?.role === "viewer";
+
+  // Load saved "Download All POs" department checkboxes (default: Classic, Bakery, Dessert only — no Dispatch)
+  useEffect(() => {
+    if (!departments.length || exportPrefsLoaded) return;
+    try {
+      const saved = localStorage.getItem(EXPORT_PREFS_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          setSelectedExportDepts(parsed);
+          setExportPrefsLoaded(true);
+          return;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    const defaults = departments
+      .filter((d) => DEFAULT_EXPORT_NAMES.has(d.name.trim().toLowerCase()))
+      .map((d) => d.name);
+    setSelectedExportDepts(defaults.length > 0 ? defaults : departments.map((d) => d.name));
+    setExportPrefsLoaded(true);
+  }, [departments, exportPrefsLoaded]);
+
+  // Persist checkbox selection whenever changed
+  useEffect(() => {
+    if (!exportPrefsLoaded) return;
+    try {
+      localStorage.setItem(EXPORT_PREFS_KEY, JSON.stringify(selectedExportDepts));
+    } catch {
+      // ignore storage errors
+    }
+  }, [selectedExportDepts, exportPrefsLoaded]);
 
   // Auto-load draft ONLY if it belongs to today; otherwise clear old days automatically
   useEffect(() => {
@@ -303,6 +349,72 @@ export default function AppPage() {
     }
     setEditingItem(null);
     setStatusMsg(`Updated item "${editingItem.name}".`);
+    await loadAllData(profile?.id);
+  }
+
+  function toggleExportDept(name: string) {
+    setSelectedExportDepts((prev) =>
+      prev.includes(name) ? prev.filter((d) => d !== name) : [...prev, name]
+    );
+  }
+
+  async function handleMoveDispatchPermanent(e: React.FormEvent) {
+    e.preventDefault();
+    if (!movingDispatchItem) return;
+    const { itemName, department_id, category, unit, qty } = movingDispatchItem;
+    if (!department_id) {
+      alert("Please select a department.");
+      return;
+    }
+
+    const existing = items.find((i) => normalizeName(i.name) === normalizeName(itemName));
+    if (existing) {
+      const { error } = await supabase
+        .from("items")
+        .update({
+          department_id,
+          category: category.trim() || "Other",
+          unit: unit.trim() || existing.unit || "Piece",
+          is_dispatch: false,
+        })
+        .eq("id", existing.id);
+      if (error) {
+        alert("Failed to move item permanently: " + error.message);
+        return;
+      }
+    } else {
+      const { error } = await supabase.from("items").insert({
+        name: itemName,
+        department_id,
+        category: category.trim() || "Other",
+        unit: unit.trim() || "Piece",
+        is_dispatch: false,
+      });
+      if (error) {
+        alert("Failed to save item permanently: " + error.message);
+        return;
+      }
+    }
+
+    // Clear any temporary override for this item so Master Catalog rule takes over immediately
+    setDispatchOverrides((prev) => {
+      const next = { ...prev };
+      delete next[itemName];
+      return next;
+    });
+
+    // If user also edited qty for today, update rawRows qty
+    setRawRows((prev) =>
+      prev.map((r) =>
+        normalizeName(r.itemName) === normalizeName(itemName) ? { ...r, qty } : r
+      )
+    );
+
+    const targetDeptName = departments.find((d) => d.id === department_id)?.name || "Department";
+    setMovingDispatchItem(null);
+    setStatusMsg(
+      `"${itemName}" permanently removed from Dispatch and added to ${targetDeptName} (${category.trim() || "Other"}).`
+    );
     await loadAllData(profile?.id);
   }
 
@@ -876,7 +988,7 @@ export default function AppPage() {
                     {result.dispatchRemovedQty} qty)
                   </h3>
                   <p className="text-xs text-slate-500 mb-2">
-                    To edit quantities or temporarily move a dispatch item into today&apos;s PO, open the <b>Dispatch</b> tab inside <b>PO Export</b>.
+                    To edit quantities or permanently move a dispatch item into a department PO, open the <b>Dispatch</b> tab inside <b>PO Export</b>.
                   </p>
                   <div className="max-h-48 overflow-auto">
                     <table className="w-full text-xs text-left">
@@ -910,20 +1022,54 @@ export default function AppPage() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h1 className="text-2xl font-bold">PO Preview & Export</h1>
               <button
-                disabled={!result}
-                onClick={() =>
-                  result &&
+                disabled={!result || selectedExportDepts.length === 0}
+                onClick={() => {
+                  if (!result) return;
+                  const deptsToDownload = departments
+                    .map((d) => d.name)
+                    .filter((name) => selectedExportDepts.includes(name));
+                  const includeDispatch = selectedExportDepts.includes("Dispatch");
                   exportAllDepartmentsExcel(
-                    departments.map((d) => d.name),
+                    deptsToDownload,
                     result.poLines,
-                    result.dispatchLines,
+                    includeDispatch ? result.dispatchLines : [],
                     runDate
-                  )
-                }
+                  );
+                }}
                 className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
               >
-                <Download size={14} /> Download All POs (Separate Files)
+                <Download size={14} /> Download Selected POs ({selectedExportDepts.length})
               </button>
+            </div>
+
+            {/* Saved Download Selection Checkboxes */}
+            <div className="rounded-xl bg-white border border-slate-200 p-3 flex flex-wrap items-center gap-4">
+              <span className="text-xs font-semibold text-slate-600">
+                Download All me include karein (Auto-Saved):
+              </span>
+              {departments.map((d) => (
+                <label
+                  key={d.id}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={selectedExportDepts.includes(d.name)}
+                    onChange={() => toggleExportDept(d.name)}
+                    className="rounded border-slate-300"
+                  />
+                  {d.name}
+                </label>
+              ))}
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={selectedExportDepts.includes("Dispatch")}
+                  onChange={() => toggleExportDept("Dispatch")}
+                  className="rounded border-amber-400"
+                />
+                Dispatch
+              </label>
             </div>
 
             {/* Department-wise Total Qty Checkpoint */}
@@ -1004,7 +1150,7 @@ export default function AppPage() {
                       <th className="p-2">Name</th>
                       <th className="p-2">Qty (Editable)</th>
                       <th className="p-2">Unit</th>
-                      <th className="p-2">Action (Today Only)</th>
+                      <th className="p-2">Action (Permanent)</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1033,20 +1179,21 @@ export default function AppPage() {
                         <td className="p-2">
                           <button
                             disabled={isViewer}
-                            onClick={() =>
-                              setDispatchOverrides((prev) => ({
-                                ...prev,
-                                [l.itemName]: {
-                                  ...prev[l.itemName],
-                                  includeInPo: true,
-                                  targetDept: departments[0]?.name || "Bakery",
-                                  qty: prev[l.itemName]?.qty ?? l.sourceQty,
-                                },
-                              }))
-                            }
-                            className="rounded bg-emerald-100 px-2 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-200"
+                            onClick={() => {
+                              const existing = items.find(
+                                (i) => normalizeName(i.name) === normalizeName(l.itemName)
+                              );
+                              setMovingDispatchItem({
+                                itemName: l.itemName,
+                                department_id: existing?.department_id || departments[0]?.id || "",
+                                category: existing?.category || l.category || "Other",
+                                unit: existing?.unit || l.unit || "Piece",
+                                qty: dispatchOverrides[l.itemName]?.qty ?? l.sourceQty,
+                              });
+                            }}
+                            className="rounded bg-emerald-100 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-200"
                           >
-                            + Add to Today&apos;s PO
+                            + Move to Dept PO (Permanent)
                           </button>
                         </td>
                       </tr>
@@ -1572,6 +1719,93 @@ export default function AppPage() {
           </div>
         )}
       </main>
+
+      {/* MOVE DISPATCH ITEM TO DEPARTMENT PERMANENTLY MODAL */}
+      {movingDispatchItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <form
+            onSubmit={handleMoveDispatchPermanent}
+            className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl space-y-4"
+          >
+            <div>
+              <h2 className="text-lg font-bold">Move Item from Dispatch (Permanent)</h2>
+              <p className="text-xs text-slate-500 mt-1">
+                Ye item Dispatch se permanently hat jayega aur selected Department &amp; Category me save ho jayega.
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600">Item Name</label>
+              <input
+                disabled
+                value={movingDispatchItem.itemName}
+                className="mt-1 w-full rounded-lg border bg-slate-50 px-3 py-2 text-sm text-slate-700"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600">Select Department</label>
+              <select
+                required
+                value={movingDispatchItem.department_id}
+                onChange={(e) =>
+                  setMovingDispatchItem({ ...movingDispatchItem, department_id: e.target.value })
+                }
+                className="mt-1 w-full rounded-lg border px-3 py-2 text-sm bg-white"
+              >
+                {departments.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600">Category (Edit)</label>
+                <input
+                  required
+                  value={movingDispatchItem.category}
+                  onChange={(e) =>
+                    setMovingDispatchItem({ ...movingDispatchItem, category: e.target.value })
+                  }
+                  placeholder="e.g. Tea Cake, Brownies"
+                  className="mt-1 w-full rounded-lg border px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600">Today&apos;s Qty</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={movingDispatchItem.qty}
+                  onChange={(e) =>
+                    setMovingDispatchItem({
+                      ...movingDispatchItem,
+                      qty: Number(e.target.value) || 0,
+                    })
+                  }
+                  className="mt-1 w-full rounded-lg border px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setMovingDispatchItem(null)}
+                className="rounded-lg border px-4 py-2 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+              >
+                Save &amp; Move Permanently
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* EDIT MASTER ITEM MODAL */}
       {editingItem && (
