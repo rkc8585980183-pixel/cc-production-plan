@@ -1,5 +1,26 @@
 export type UserRole = "super_admin" | "admin" | "planner" | "viewer";
 
+export type AppTab =
+  | "dashboard"
+  | "import"
+  | "export"
+  | "catalog"
+  | "hampers"
+  | "departments"
+  | "users"
+  | "history";
+
+export const ALL_TABS: { id: AppTab; label: string }[] = [
+  { id: "dashboard", label: "Dashboard" },
+  { id: "import", label: "Daily Import" },
+  { id: "export", label: "PO Export" },
+  { id: "catalog", label: "Master Catalog" },
+  { id: "hampers", label: "Hamper Rules" },
+  { id: "departments", label: "Departments" },
+  { id: "users", label: "Users & Access" },
+  { id: "history", label: "History & Logs" },
+];
+
 export interface Department {
   id: string;
   name: string;
@@ -11,6 +32,7 @@ export interface Profile {
   full_name: string | null;
   role: UserRole;
   department_id: string | null;
+  allowed_tabs: AppTab[] | null;
 }
 
 export interface MasterItem {

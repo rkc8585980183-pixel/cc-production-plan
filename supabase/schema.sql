@@ -15,22 +15,29 @@ insert into public.departments (name) values
   ('Dessert')
 on conflict (name) do nothing;
 
--- 2. Profiles (Role-based access)
+-- 2. Profiles (Role-based access + allowed tabs)
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   email text not null,
   full_name text,
   role text not null default 'planner' check (role in ('super_admin', 'admin', 'planner', 'viewer')),
   department_id uuid references public.departments(id) on delete set null,
+  allowed_tabs text[] default array['dashboard','import','export','catalog','hampers','history'],
   created_at timestamptz default now()
 );
 
--- Auto-create profile on signup (first user can be updated to 'admin' manually)
+-- Auto-create profile on signup
 create or replace function public.handle_new_user()
 returns trigger as $$
 begin
-  insert into public.profiles (id, email, full_name, role)
-  values (new.id, new.email, coalesce(new.raw_user_meta_data->>'full_name', split_part(new.email, '@', 1)), 'planner');
+  insert into public.profiles (id, email, full_name, role, allowed_tabs)
+  values (
+    new.id,
+    new.email,
+    coalesce(new.raw_user_meta_data->>'full_name', split_part(new.email, '@', 1)),
+    'planner',
+    array['dashboard','import','export','catalog','hampers','history']
+  );
   return new;
 end;
 $$ language plpgsql security definer;
@@ -80,7 +87,7 @@ create table if not exists public.daily_runs (
   created_at timestamptz default now()
 );
 
--- 6. Daily Run Line Items (NO store-wise drilldown stored)
+-- 6. Daily Run Line Items
 create table if not exists public.daily_run_lines (
   id uuid primary key default gen_random_uuid(),
   run_id uuid not null references public.daily_runs(id) on delete cascade,
@@ -104,7 +111,7 @@ create table if not exists public.audit_logs (
   created_at timestamptz default now()
 );
 
--- Row Level Security (enable for authenticated users)
+-- Row Level Security
 alter table public.departments enable row level security;
 alter table public.profiles enable row level security;
 alter table public.items enable row level security;
@@ -113,12 +120,21 @@ alter table public.daily_runs enable row level security;
 alter table public.daily_run_lines enable row level security;
 alter table public.audit_logs enable row level security;
 
+drop policy if exists "auth_read_departments" on public.departments;
+drop policy if exists "auth_write_departments" on public.departments;
+drop policy if exists "auth_read_profiles" on public.profiles;
+drop policy if exists "auth_update_own_profile" on public.profiles;
+drop policy if exists "auth_update_all_profiles" on public.profiles;
+drop policy if exists "auth_all_items" on public.items;
+drop policy if exists "auth_all_hamper_rules" on public.hamper_rules;
+drop policy if exists "auth_all_daily_runs" on public.daily_runs;
+drop policy if exists "auth_all_daily_run_lines" on public.daily_run_lines;
+drop policy if exists "auth_all_audit_logs" on public.audit_logs;
+
 create policy "auth_read_departments" on public.departments for select to authenticated using (true);
 create policy "auth_write_departments" on public.departments for all to authenticated using (true) with check (true);
-
 create policy "auth_read_profiles" on public.profiles for select to authenticated using (true);
-create policy "auth_update_own_profile" on public.profiles for update to authenticated using (auth.uid() = id);
-
+create policy "auth_update_all_profiles" on public.profiles for update to authenticated using (true) with check (true);
 create policy "auth_all_items" on public.items for all to authenticated using (true) with check (true);
 create policy "auth_all_hamper_rules" on public.hamper_rules for all to authenticated using (true) with check (true);
 create policy "auth_all_daily_runs" on public.daily_runs for all to authenticated using (true) with check (true);

@@ -12,14 +12,19 @@ import {
   LayoutDashboard,
   Lock,
   LogOut,
+  Pencil,
   Plus,
+  RotateCcw,
   Trash2,
   Unlock,
   Upload,
+  Users,
   AlertTriangle,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import {
+  ALL_TABS,
+  AppTab,
   AuditLog,
   DailyRun,
   Department,
@@ -29,11 +34,13 @@ import {
   Profile,
   RawParsedRow,
   TempMapping,
+  UserRole,
 } from "@/lib/types";
 import {
   downloadDepartmentsTemplate,
   downloadHamperRulesTemplate,
   downloadItemsTemplate,
+  exportAllDepartmentsExcel,
   exportDepartmentExcel,
   findFuzzyMatches,
   normalizeName,
@@ -44,7 +51,11 @@ import {
   processDistributionRows,
 } from "@/lib/excel-engine";
 
-type Tab = "dashboard" | "import" | "export" | "catalog" | "hampers" | "departments" | "history";
+const STORAGE_KEY_PREFIX = "bakery_po_draft_";
+
+function todayStr() {
+  return new Date().toISOString().slice(0, 10);
+}
 
 export default function AppPage() {
   const [sessionEmail, setSessionEmail] = useState<string | null>(null);
@@ -54,19 +65,26 @@ export default function AppPage() {
   const [password, setPassword] = useState("");
   const [authError, setAuthError] = useState("");
 
-  const [tab, setTab] = useState<Tab>("dashboard");
+  const [tab, setTab] = useState<AppTab>("dashboard");
   const [departments, setDepartments] = useState<Department[]>([]);
   const [items, setItems] = useState<MasterItem[]>([]);
   const [hamperRules, setHamperRules] = useState<HamperRule[]>([]);
   const [runs, setRuns] = useState<DailyRun[]>([]);
   const [logs, setLogs] = useState<AuditLog[]>([]);
+  const [allProfiles, setAllProfiles] = useState<Profile[]>([]);
 
-  // Daily import state
-  const [runDate, setRunDate] = useState(() => new Date().toISOString().slice(0, 10));
+  // Daily import state (auto-resets next day)
+  const [runDate, setRunDate] = useState(() => todayStr());
   const [rawRows, setRawRows] = useState<RawParsedRow[]>([]);
   const [tempMappings, setTempMappings] = useState<Record<string, TempMapping>>({});
+  const [dispatchOverrides, setDispatchOverrides] = useState<
+    Record<string, { qty?: number; includeInPo?: boolean; targetDept?: string }>
+  >({});
   const [showUnmappedModal, setShowUnmappedModal] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string>("");
+
+  // Edit Master Item Modal state
+  const [editingItem, setEditingItem] = useState<MasterItem | null>(null);
 
   // Forms
   const [newDeptName, setNewDeptName] = useState("");
@@ -83,11 +101,58 @@ export default function AppPage() {
     qty_per_hamper: "1",
     keep_parent_in_po: false,
   });
+  const [newUserForm, setNewUserForm] = useState({
+    email: "",
+    password: "",
+    full_name: "",
+    role: "planner" as UserRole,
+    allowed_tabs: ["dashboard", "import", "export", "catalog", "hampers", "history"] as AppTab[],
+  });
 
   const [activeExportDept, setActiveExportDept] = useState<string>("Bakery");
 
-  const isAdmin = profile?.role === "admin" || profile?.role === "super_admin";
+  const isSuperAdmin = profile?.role === "super_admin";
+  const isAdmin = profile?.role === "admin" || isSuperAdmin;
   const isViewer = profile?.role === "viewer";
+
+  // Auto-load draft ONLY if it belongs to today; otherwise clear old days automatically
+  useEffect(() => {
+    try {
+      const today = todayStr();
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith(STORAGE_KEY_PREFIX) && key !== `${STORAGE_KEY_PREFIX}${today}`) {
+          localStorage.removeItem(key);
+        }
+      }
+      const saved = localStorage.getItem(`${STORAGE_KEY_PREFIX}${today}`);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed.rawRows)) setRawRows(parsed.rawRows);
+        if (parsed.tempMappings) setTempMappings(parsed.tempMappings);
+        if (parsed.dispatchOverrides) setDispatchOverrides(parsed.dispatchOverrides);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  // Save draft to localStorage under today's date
+  useEffect(() => {
+    try {
+      const today = todayStr();
+      if (rawRows.length > 0) {
+        localStorage.setItem(
+          `${STORAGE_KEY_PREFIX}${today}`,
+          JSON.stringify({ rawRows, tempMappings, dispatchOverrides })
+        );
+      } else {
+        localStorage.removeItem(`${STORAGE_KEY_PREFIX}${today}`);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [rawRows, tempMappings, dispatchOverrides]);
 
   useEffect(() => {
     const init = async () => {
@@ -113,24 +178,25 @@ export default function AppPage() {
   }, []);
 
   async function loadAllData(userId?: string) {
-    const [dRes, iRes, hRes, rRes, lRes] = await Promise.all([
+    const [dRes, iRes, hRes, rRes, lRes, prRes] = await Promise.all([
       supabase.from("departments").select("*").order("name"),
       supabase.from("items").select("*").order("name"),
       supabase.from("hamper_rules").select("*"),
       supabase.from("daily_runs").select("*").order("run_date", { ascending: false }).limit(30),
       supabase.from("audit_logs").select("*").order("created_at", { ascending: false }).limit(50),
+      supabase.from("profiles").select("*").order("email"),
     ]);
     if (dRes.data) {
       setDepartments(dRes.data);
       if (!itemForm.department_id && dRes.data[0]) {
         setItemForm((f) => ({ ...f, department_id: dRes.data[0].id }));
       }
-      if (!activeExportDept && dRes.data[0]) setActiveExportDept(dRes.data[0].name);
     }
     if (iRes.data) setItems(iRes.data);
     if (hRes.data) setHamperRules(hRes.data);
     if (rRes.data) setRuns(rRes.data);
     if (lRes.data) setLogs(lRes.data);
+    if (prRes.data) setAllProfiles(prRes.data as Profile[]);
 
     if (userId) {
       const pRes = await supabase.from("profiles").select("*").eq("id", userId).single();
@@ -149,17 +215,31 @@ export default function AppPage() {
     await supabase.auth.signOut();
   }
 
-  // Unmapped items check
+  function handleResetImport() {
+    if (!confirm("Clear today's imported distribution plan and reset?")) return;
+    setRawRows([]);
+    setTempMappings({});
+    setDispatchOverrides({});
+    localStorage.removeItem(`${STORAGE_KEY_PREFIX}${todayStr()}`);
+    setStatusMsg("Daily import cleared. Ready for a fresh upload.");
+  }
+
   const unmappedRows = useMemo(() => {
     const known = new Set(items.map((i) => normalizeName(i.name)));
     return rawRows.filter((r) => !known.has(normalizeName(r.itemName)) && !tempMappings[r.itemName]);
   }, [rawRows, items, tempMappings]);
 
-  // Live processing result
   const result: ProcessingResult | null = useMemo(() => {
     if (!rawRows.length) return null;
-    return processDistributionRows(rawRows, items, departments, hamperRules, tempMappings);
-  }, [rawRows, items, departments, hamperRules, tempMappings]);
+    return processDistributionRows(
+      rawRows,
+      items,
+      departments,
+      hamperRules,
+      tempMappings,
+      dispatchOverrides
+    );
+  }, [rawRows, items, departments, hamperRules, tempMappings, dispatchOverrides]);
 
   const existingRunForDate = useMemo(
     () => runs.find((r) => r.run_date === runDate),
@@ -174,19 +254,17 @@ export default function AppPage() {
     const parsed = await parseDistributionExcel(file);
     setRawRows(parsed);
     setTempMappings({});
+    setDispatchOverrides({});
     const known = new Set(items.map((i) => normalizeName(i.name)));
     const hasUnknown = parsed.some((r) => !known.has(normalizeName(r.itemName)));
     if (hasUnknown) {
       setShowUnmappedModal(true);
     }
-    setStatusMsg(`Imported ${parsed.length} items (last Total column ignored, row sums calculated).`);
+    setStatusMsg(`Imported ${parsed.length} items (Total & "All groups" summary rows removed).`);
     e.target.value = "";
   }
 
-  async function saveUnmappedItem(
-    rawName: string,
-    draft: TempMapping
-  ) {
+  async function saveUnmappedItem(rawName: string, draft: TempMapping) {
     if (draft.savePermanent && !draft.mappedToExistingName) {
       const dept = departments.find((d) => d.name === draft.departmentName);
       const { error } = await supabase.from("items").insert({
@@ -204,6 +282,28 @@ export default function AppPage() {
     } else {
       setTempMappings((prev) => ({ ...prev, [rawName]: draft }));
     }
+  }
+
+  async function handleSaveEditedItem(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingItem) return;
+    const { error } = await supabase
+      .from("items")
+      .update({
+        name: editingItem.name.trim(),
+        department_id: editingItem.department_id || null,
+        category: editingItem.category.trim() || "Other",
+        unit: editingItem.unit.trim() || "Piece",
+        is_dispatch: editingItem.is_dispatch,
+      })
+      .eq("id", editingItem.id);
+    if (error) {
+      alert("Update failed: " + error.message);
+      return;
+    }
+    setEditingItem(null);
+    setStatusMsg(`Updated item "${editingItem.name}".`);
+    await loadAllData(profile?.id);
   }
 
   async function handleFinalizeRun() {
@@ -343,6 +443,42 @@ export default function AppPage() {
     await loadAllData(profile?.id);
   }
 
+  async function handleCreateUser(e: React.FormEvent) {
+    e.preventDefault();
+    const res = await fetch("/api/admin/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(newUserForm),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.error || "Failed to create user.");
+      return;
+    }
+    setStatusMsg(`User "${newUserForm.email}" created successfully.`);
+    setNewUserForm({
+      email: "",
+      password: "",
+      full_name: "",
+      role: "planner",
+      allowed_tabs: ["dashboard", "import", "export", "catalog", "hampers", "history"],
+    });
+    await loadAllData(profile?.id);
+  }
+
+  async function handleUpdateUserAccess(user: Profile, role: UserRole, allowed_tabs: AppTab[]) {
+    const { error } = await supabase
+      .from("profiles")
+      .update({ role, allowed_tabs })
+      .eq("id", user.id);
+    if (error) {
+      alert("Failed updating access: " + error.message);
+      return;
+    }
+    setStatusMsg(`Updated access for ${user.email}.`);
+    await loadAllData(profile?.id);
+  }
+
   async function handleBulkDepartmentsImport(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -370,7 +506,6 @@ export default function AppPage() {
       return;
     }
 
-    // Ensure all departments exist first
     const deptMap = new Map(departments.map((d) => [normalizeName(d.name), d.id]));
     const missingDepts = Array.from(
       new Set(
@@ -514,18 +649,36 @@ export default function AppPage() {
     );
   }
 
-  const navItems: { id: Tab; label: string; icon: React.ReactNode; adminOnly?: boolean }[] = [
+  const navItems: { id: AppTab; label: string; icon: React.ReactNode; adminOnly?: boolean }[] = [
     { id: "dashboard", label: "Dashboard", icon: <LayoutDashboard size={18} /> },
     { id: "import", label: "Daily Import", icon: <Upload size={18} /> },
     { id: "export", label: "PO Export", icon: <FileSpreadsheet size={18} /> },
     { id: "catalog", label: "Master Catalog", icon: <Database size={18} /> },
     { id: "hampers", label: "Hamper Rules", icon: <GitMerge size={18} /> },
     { id: "departments", label: "Departments", icon: <Layers size={18} />, adminOnly: true },
+    { id: "users", label: "Users & Access", icon: <Users size={18} />, adminOnly: true },
     { id: "history", label: "History & Logs", icon: <History size={18} /> },
   ];
 
+  const allowedNav = navItems.filter((n) => {
+    if (isSuperAdmin) return true;
+    if (n.adminOnly && !isAdmin) return false;
+    if (profile?.allowed_tabs && profile.allowed_tabs.length > 0) {
+      return profile.allowed_tabs.includes(n.id);
+    }
+    return true;
+  });
+
   const deptById = new Map(departments.map((d) => [d.id, d.name]));
   const itemById = new Map(items.map((i) => [i.id, i.name]));
+
+  // Department-wise totals for PO Export Checkpoint
+  const deptTotals = departments.map((d) => ({
+    name: d.name,
+    qty: (result?.poLines || [])
+      .filter((l) => l.departmentName === d.name)
+      .reduce((s, l) => s + l.finalPoQty, 0),
+  }));
 
   return (
     <div className="flex min-h-screen">
@@ -539,22 +692,20 @@ export default function AppPage() {
           </span>
         </div>
         <nav className="flex-1 p-3 space-y-1">
-          {navItems
-            .filter((n) => !n.adminOnly || isAdmin)
-            .map((n) => (
-              <button
-                key={n.id}
-                onClick={() => setTab(n.id)}
-                className={`w-full flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium ${
-                  tab === n.id
-                    ? "bg-slate-900 text-white"
-                    : "text-slate-600 hover:bg-slate-100"
-                }`}
-              >
-                {n.icon}
-                {n.label}
-              </button>
-            ))}
+          {allowedNav.map((n) => (
+            <button
+              key={n.id}
+              onClick={() => setTab(n.id)}
+              className={`w-full flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium ${
+                tab === n.id
+                  ? "bg-slate-900 text-white"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              {n.icon}
+              {n.label}
+            </button>
+          ))}
         </nav>
         <div className="p-3 border-t border-slate-200">
           <button
@@ -584,7 +735,7 @@ export default function AppPage() {
                 <p className="text-2xl font-bold mt-1">{result?.rawRowSum ?? 0}</p>
               </div>
               <div className="rounded-xl bg-white p-5 border border-slate-200">
-                <p className="text-xs text-slate-500">Removed (Dispatch Mapped)</p>
+                <p className="text-xs text-slate-500">Dispatch Dept Total</p>
                 <p className="text-2xl font-bold mt-1 text-amber-600">
                   {result?.dispatchRemovedQty ?? 0}
                 </p>
@@ -629,6 +780,14 @@ export default function AppPage() {
                   onChange={(e) => setRunDate(e.target.value)}
                   className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
                 />
+                {rawRows.length > 0 && !isViewer && (
+                  <button
+                    onClick={handleResetImport}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-100"
+                  >
+                    <RotateCcw size={14} /> Reset Import
+                  </button>
+                )}
                 {isLocked && (
                   <span className="inline-flex items-center gap-1 rounded-lg bg-red-100 px-3 py-2 text-xs font-semibold text-red-700">
                     <Lock size={14} /> LOCKED
@@ -653,7 +812,8 @@ export default function AppPage() {
                   <Upload size={16} /> Upload Distribution Plan (.xlsx)
                 </label>
                 <p className="mt-2 text-xs text-slate-500">
-                  Last &quot;Total&quot; column is ignored. Store columns are summed per item row.
+                  Last &quot;Total&quot; column &amp; &quot;All groups&quot; summary rows are ignored.
+                  Draft auto-clears automatically the next day.
                 </p>
               </div>
             )}
@@ -674,7 +834,6 @@ export default function AppPage() {
 
             {result && (
               <>
-                {/* Reconciliation Bar */}
                 <div
                   className={`rounded-xl border p-4 flex flex-wrap items-center justify-between gap-4 ${
                     result.isBalanced
@@ -696,10 +855,9 @@ export default function AppPage() {
                   </button>
                 </div>
 
-                {/* Hamper Expansion Log */}
                 {result.hamperLogs.length > 0 && (
                   <div className="rounded-xl bg-white border border-slate-200 p-4">
-                    <h3 className="font-semibold text-sm mb-2">Hamper Expansion Log</h3>
+                    <h3 className="font-semibold text-sm mb-2">Hamper Expansion Log (Child Qty + Hamper Qty)</h3>
                     <ul className="text-xs space-y-1 text-slate-700">
                       {result.hamperLogs.map((h, i) => (
                         <li key={i}>
@@ -712,12 +870,14 @@ export default function AppPage() {
                   </div>
                 )}
 
-                {/* Dispatch Removed Table */}
                 <div className="rounded-xl bg-white border border-slate-200 p-4">
                   <h3 className="font-semibold text-sm mb-2">
-                    Removed Dispatch Items ({result.dispatchLines.length} items ·{" "}
+                    Dispatch Department Items ({result.dispatchLines.length} items ·{" "}
                     {result.dispatchRemovedQty} qty)
                   </h3>
+                  <p className="text-xs text-slate-500 mb-2">
+                    To edit quantities or temporarily move a dispatch item into today&apos;s PO, open the <b>Dispatch</b> tab inside <b>PO Export</b>.
+                  </p>
                   <div className="max-h-48 overflow-auto">
                     <table className="w-full text-xs text-left">
                       <thead className="bg-slate-50">
@@ -747,7 +907,48 @@ export default function AppPage() {
         {/* PO EXPORT */}
         {tab === "export" && (
           <div className="space-y-4">
-            <h1 className="text-2xl font-bold">PO Preview & Export</h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h1 className="text-2xl font-bold">PO Preview & Export</h1>
+              <button
+                disabled={!result}
+                onClick={() =>
+                  result &&
+                  exportAllDepartmentsExcel(
+                    departments.map((d) => d.name),
+                    result.poLines,
+                    result.dispatchLines,
+                    runDate
+                  )
+                }
+                className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
+              >
+                <Download size={14} /> Download All POs (Separate Files)
+              </button>
+            </div>
+
+            {/* Department-wise Total Qty Checkpoint */}
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+              {deptTotals.map((dt) => (
+                <div key={dt.name} className="rounded-xl bg-white p-4 border border-slate-200">
+                  <p className="text-xs text-slate-500">{dt.name} Total Qty</p>
+                  <p className="text-xl font-bold mt-1">{dt.qty}</p>
+                </div>
+              ))}
+              <div className="rounded-xl bg-amber-50 p-4 border border-amber-200">
+                <p className="text-xs text-amber-700">Dispatch Total Qty</p>
+                <p className="text-xl font-bold mt-1 text-amber-800">
+                  {result?.dispatchRemovedQty ?? 0}
+                </p>
+              </div>
+              <div className="rounded-xl bg-emerald-50 p-4 border border-emerald-200">
+                <p className="text-xs text-emerald-700">Grand PO Total</p>
+                <p className="text-xl font-bold mt-1 text-emerald-800">
+                  {result?.netPoQty ?? 0}
+                </p>
+              </div>
+            </div>
+
+            {/* Department Tabs + Editable Dispatch Tab */}
             <div className="flex flex-wrap gap-2">
               {departments.map((d) => (
                 <button
@@ -762,44 +963,133 @@ export default function AppPage() {
                   {d.name}
                 </button>
               ))}
+              <button
+                onClick={() => setActiveExportDept("Dispatch")}
+                className={`rounded-lg px-4 py-2 text-sm font-medium border ${
+                  activeExportDept === "Dispatch"
+                    ? "bg-amber-600 text-white border-amber-600"
+                    : "bg-amber-50 text-amber-800 border-amber-300"
+                }`}
+              >
+                Dispatch (Editable)
+              </button>
             </div>
-            <div className="rounded-xl bg-white border border-slate-200 p-4">
-              <div className="flex items-center justify-between mb-3">
+
+            <div className="rounded-xl bg-white border border-slate-200 p-4 overflow-auto">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <h3 className="font-semibold">
                   {activeExportDept} PO ({runDate}) — 0 qty auto-hidden
                 </h3>
                 <button
                   disabled={!result}
                   onClick={() =>
-                    result && exportDepartmentExcel(activeExportDept, result.poLines, runDate)
+                    result &&
+                    exportDepartmentExcel(
+                      activeExportDept,
+                      activeExportDept === "Dispatch" ? result.dispatchLines : result.poLines,
+                      runDate
+                    )
                   }
                   className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
                 >
                   <Download size={14} /> Download {activeExportDept}.xlsx
                 </button>
               </div>
-              <table className="w-full text-sm text-left">
-                <thead className="bg-slate-50">
-                  <tr>
-                    <th className="p-2">Category</th>
-                    <th className="p-2">Name</th>
-                    <th className="p-2">Quantity</th>
-                    <th className="p-2">Unit</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(result?.poLines || [])
-                    .filter((l) => l.departmentName === activeExportDept && l.finalPoQty > 0)
-                    .map((l, i) => (
-                      <tr key={i} className="border-t">
+
+              {activeExportDept === "Dispatch" ? (
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-amber-50">
+                    <tr>
+                      <th className="p-2">Category</th>
+                      <th className="p-2">Name</th>
+                      <th className="p-2">Qty (Editable)</th>
+                      <th className="p-2">Unit</th>
+                      <th className="p-2">Action (Today Only)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(result?.dispatchLines || []).map((l) => (
+                      <tr key={l.itemName} className="border-t">
                         <td className="p-2">{l.category}</td>
                         <td className="p-2">{l.itemName}</td>
-                        <td className="p-2 font-semibold">{l.finalPoQty}</td>
+                        <td className="p-2">
+                          <input
+                            type="number"
+                            min={0}
+                            value={dispatchOverrides[l.itemName]?.qty ?? l.sourceQty}
+                            onChange={(e) =>
+                              setDispatchOverrides((prev) => ({
+                                ...prev,
+                                [l.itemName]: {
+                                  ...prev[l.itemName],
+                                  qty: Number(e.target.value),
+                                },
+                              }))
+                            }
+                            className="w-24 rounded border px-2 py-1 text-xs"
+                          />
+                        </td>
                         <td className="p-2">{l.unit}</td>
+                        <td className="p-2">
+                          <button
+                            disabled={isViewer}
+                            onClick={() =>
+                              setDispatchOverrides((prev) => ({
+                                ...prev,
+                                [l.itemName]: {
+                                  ...prev[l.itemName],
+                                  includeInPo: true,
+                                  targetDept: departments[0]?.name || "Bakery",
+                                  qty: prev[l.itemName]?.qty ?? l.sourceQty,
+                                },
+                              }))
+                            }
+                            className="rounded bg-emerald-100 px-2 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-200"
+                          >
+                            + Add to Today&apos;s PO
+                          </button>
+                        </td>
                       </tr>
                     ))}
-                </tbody>
-              </table>
+                    {(!result?.dispatchLines || result.dispatchLines.length === 0) && (
+                      <tr>
+                        <td colSpan={5} className="p-4 text-center text-slate-400 text-xs">
+                          No items currently in Dispatch department.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              ) : (
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-slate-50">
+                    <tr>
+                      <th className="p-2">Category</th>
+                      <th className="p-2">Name</th>
+                      <th className="p-2">Base Qty</th>
+                      <th className="p-2">+ Hamper</th>
+                      <th className="p-2">Final PO Qty</th>
+                      <th className="p-2">Unit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(result?.poLines || [])
+                      .filter((l) => l.departmentName === activeExportDept && l.finalPoQty > 0)
+                      .map((l, i) => (
+                        <tr key={i} className="border-t">
+                          <td className="p-2">{l.category}</td>
+                          <td className="p-2">{l.itemName}</td>
+                          <td className="p-2 text-slate-500">{l.sourceQty}</td>
+                          <td className="p-2 text-emerald-700">
+                            {l.addedHamperQty > 0 ? `+${l.addedHamperQty}` : "-"}
+                          </td>
+                          <td className="p-2 font-bold">{l.finalPoQty}</td>
+                          <td className="p-2">{l.unit}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              )}
             </div>
           </div>
         )}
@@ -881,7 +1171,7 @@ export default function AppPage() {
                     checked={itemForm.is_dispatch}
                     onChange={(e) => setItemForm({ ...itemForm, is_dispatch: e.target.checked })}
                   />
-                  Mark as Dispatch Item (auto-removed from kitchen PO)
+                  Mark as Dispatch Item (auto-moved to Dispatch department)
                 </label>
               </form>
             )}
@@ -894,7 +1184,7 @@ export default function AppPage() {
                     <th className="p-3">Category</th>
                     <th className="p-3">Unit</th>
                     <th className="p-3">Dispatch Remove?</th>
-                    <th className="p-3">Action</th>
+                    <th className="p-3">Actions</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -914,10 +1204,19 @@ export default function AppPage() {
                               : "bg-slate-100 text-slate-600"
                           }`}
                         >
-                          {it.is_dispatch ? "Yes (Remove)" : "No"}
+                          {it.is_dispatch ? "Yes (Dispatch)" : "No"}
                         </button>
                       </td>
-                      <td className="p-3">
+                      <td className="p-3 flex items-center gap-3">
+                        {!isViewer && (
+                          <button
+                            onClick={() => setEditingItem({ ...it })}
+                            className="text-blue-600 hover:text-blue-800"
+                            title="Edit / Move Department"
+                          >
+                            <Pencil size={15} />
+                          </button>
+                        )}
                         {isAdmin && (
                           <button
                             onClick={() => deleteItem(it.id)}
@@ -967,7 +1266,7 @@ export default function AppPage() {
             </div>
             <p className="text-sm text-slate-600">
               Map a Hamper (parent item) to its inside component item(s). Qty from the hamper is
-              automatically added into the component item&apos;s PO qty.
+              automatically added into the child item&apos;s PO qty (e.g. Child 10 + Hamper 5 = 15).
             </p>
             {!isViewer && (
               <form
@@ -1113,6 +1412,114 @@ export default function AppPage() {
           </div>
         )}
 
+        {/* USERS & ACCESS */}
+        {tab === "users" && isAdmin && (
+          <div className="space-y-6">
+            <h1 className="text-2xl font-bold">Users & Tab Access Management</h1>
+
+            {/* Create New User */}
+            <form
+              onSubmit={handleCreateUser}
+              className="rounded-xl bg-white border border-slate-200 p-5 space-y-4"
+            >
+              <h3 className="font-semibold text-sm">Create New User</h3>
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                <input
+                  required
+                  type="text"
+                  placeholder="Full Name"
+                  value={newUserForm.full_name}
+                  onChange={(e) => setNewUserForm({ ...newUserForm, full_name: e.target.value })}
+                  className="rounded-lg border px-3 py-2 text-sm"
+                />
+                <input
+                  required
+                  type="email"
+                  placeholder="Email"
+                  value={newUserForm.email}
+                  onChange={(e) => setNewUserForm({ ...newUserForm, email: e.target.value })}
+                  className="rounded-lg border px-3 py-2 text-sm"
+                />
+                <input
+                  required
+                  type="password"
+                  placeholder="Password (min 6 chars)"
+                  value={newUserForm.password}
+                  onChange={(e) => setNewUserForm({ ...newUserForm, password: e.target.value })}
+                  className="rounded-lg border px-3 py-2 text-sm"
+                />
+                <select
+                  value={newUserForm.role}
+                  onChange={(e) =>
+                    setNewUserForm({ ...newUserForm, role: e.target.value as UserRole })
+                  }
+                  className="rounded-lg border px-3 py-2 text-sm"
+                >
+                  <option value="planner">Planner</option>
+                  <option value="viewer">Viewer</option>
+                  <option value="admin">Admin</option>
+                  {isSuperAdmin && <option value="super_admin">Super Admin</option>}
+                </select>
+              </div>
+              <div>
+                <p className="text-xs font-medium text-slate-600 mb-2">Allowed Tabs:</p>
+                <div className="flex flex-wrap gap-3">
+                  {ALL_TABS.map((t) => {
+                    const checked = newUserForm.allowed_tabs.includes(t.id);
+                    return (
+                      <label key={t.id} className="flex items-center gap-1.5 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setNewUserForm((f) => ({
+                              ...f,
+                              allowed_tabs: checked
+                                ? f.allowed_tabs.filter((id) => id !== t.id)
+                                : [...f.allowed_tabs, t.id],
+                            }))
+                          }
+                        />
+                        {t.label}
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+              <button
+                type="submit"
+                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white"
+              >
+                Create User
+              </button>
+            </form>
+
+            {/* Existing Users Table */}
+            <div className="rounded-xl bg-white border border-slate-200 overflow-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50">
+                  <tr>
+                    <th className="p-3">User</th>
+                    <th className="p-3">Role</th>
+                    <th className="p-3">Allowed Tabs</th>
+                    <th className="p-3">Save</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {allProfiles.map((u) => (
+                    <UserAccessRow
+                      key={u.id}
+                      user={u}
+                      isSuperAdmin={isSuperAdmin}
+                      onSave={handleUpdateUserAccess}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
         {/* HISTORY & LOGS */}
         {tab === "history" && (
           <div className="space-y-6">
@@ -1166,6 +1573,86 @@ export default function AppPage() {
         )}
       </main>
 
+      {/* EDIT MASTER ITEM MODAL */}
+      {editingItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <form
+            onSubmit={handleSaveEditedItem}
+            className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl space-y-4"
+          >
+            <h2 className="text-lg font-bold">Edit Mapped Item</h2>
+            <div>
+              <label className="block text-xs font-medium text-slate-600">Item Name</label>
+              <input
+                required
+                value={editingItem.name}
+                onChange={(e) => setEditingItem({ ...editingItem, name: e.target.value })}
+                className="mt-1 w-full rounded-lg border px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-600">Department (Move)</label>
+              <select
+                value={editingItem.department_id || ""}
+                onChange={(e) =>
+                  setEditingItem({ ...editingItem, department_id: e.target.value || null })
+                }
+                className="mt-1 w-full rounded-lg border px-3 py-2 text-sm"
+              >
+                {departments.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600">Category</label>
+                <input
+                  value={editingItem.category}
+                  onChange={(e) => setEditingItem({ ...editingItem, category: e.target.value })}
+                  className="mt-1 w-full rounded-lg border px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600">Unit</label>
+                <input
+                  value={editingItem.unit}
+                  onChange={(e) => setEditingItem({ ...editingItem, unit: e.target.value })}
+                  className="mt-1 w-full rounded-lg border px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                checked={editingItem.is_dispatch}
+                onChange={(e) =>
+                  setEditingItem({ ...editingItem, is_dispatch: e.target.checked })
+                }
+              />
+              Mark as Dispatch Item
+            </label>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingItem(null)}
+                className="rounded-lg border px-4 py-2 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white"
+              >
+                Save Changes
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* UNMAPPED ITEM POPUP MODAL */}
       {showUnmappedModal && unmappedRows.length > 0 && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
@@ -1197,6 +1684,73 @@ export default function AppPage() {
         </div>
       )}
     </div>
+  );
+}
+
+function UserAccessRow({
+  user,
+  isSuperAdmin,
+  onSave,
+}: {
+  user: Profile;
+  isSuperAdmin: boolean;
+  onSave: (u: Profile, role: UserRole, tabs: AppTab[]) => void;
+}) {
+  const [role, setRole] = useState<UserRole>(user.role);
+  const [tabs, setTabs] = useState<AppTab[]>(
+    user.allowed_tabs && user.allowed_tabs.length
+      ? user.allowed_tabs
+      : ["dashboard", "import", "export", "catalog", "hampers", "history"]
+  );
+
+  return (
+    <tr className="border-t align-top">
+      <td className="p-3">
+        <div className="font-medium text-xs">{user.full_name || user.email}</div>
+        <div className="text-[11px] text-slate-500">{user.email}</div>
+      </td>
+      <td className="p-3">
+        <select
+          value={role}
+          onChange={(e) => setRole(e.target.value as UserRole)}
+          className="rounded border px-2 py-1 text-xs bg-white"
+        >
+          <option value="planner">Planner</option>
+          <option value="viewer">Viewer</option>
+          <option value="admin">Admin</option>
+          {isSuperAdmin && <option value="super_admin">Super Admin</option>}
+        </select>
+      </td>
+      <td className="p-3">
+        <div className="flex flex-wrap gap-2">
+          {ALL_TABS.map((t) => {
+            const checked = tabs.includes(t.id);
+            return (
+              <label key={t.id} className="flex items-center gap-1 text-[11px]">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() =>
+                    setTabs((prev) =>
+                      checked ? prev.filter((id) => id !== t.id) : [...prev, t.id]
+                    )
+                  }
+                />
+                {t.label}
+              </label>
+            );
+          })}
+        </div>
+      </td>
+      <td className="p-3">
+        <button
+          onClick={() => onSave(user, role, tabs)}
+          className="rounded bg-slate-900 px-3 py-1 text-xs font-semibold text-white"
+        >
+          Save
+        </button>
+      </td>
+    </tr>
   );
 }
 

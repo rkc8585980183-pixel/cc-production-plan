@@ -18,6 +18,9 @@ const IGNORED_NAMES = new Set([
   "grand total",
   "sub total",
   "subtotal",
+  "all groups",
+  "all group",
+  "all total",
   "cakes",
   "desserts",
   "cheesecakes",
@@ -32,6 +35,15 @@ const IGNORED_NAMES = new Set([
   "jar",
   "chocolate",
 ]);
+
+function isIgnoredSummaryRow(rawName: string): boolean {
+  const low = rawName.trim().toLowerCase();
+  if (!low || IGNORED_NAMES.has(low)) return true;
+  if (low.includes("all groups") || low.includes("grand total") || low === "all group") return true;
+  if (low.startsWith("total ") || low.endsWith(" total")) return true;
+  if (/\d{1,2}-[a-z]{3}-\d{4}/i.test(rawName)) return true;
+  return false;
+}
 
 export function normalizeName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]/g, "").trim();
@@ -77,7 +89,7 @@ export function findFuzzyMatches(itemName: string, masterItems: MasterItem[], li
  * - Only extracts Item Name (col 1 if col 0 is numeric/blank/pricing, else col 0)
  * - Sums all numeric store columns on that row
  * - ALWAYS IGNORES the last column ("Total" column)
- * - Does NOT store store-wise drilldown
+ * - Ignores summary rows such as "All groups", "Total", "Grand Total"
  */
 export async function parseDistributionExcel(file: File): Promise<RawParsedRow[]> {
   const buffer = await file.arrayBuffer();
@@ -90,7 +102,6 @@ export async function parseDistributionExcel(file: File): Promise<RawParsedRow[]
 
   if (!rows.length) return [];
 
-  // Find the last non-empty column index in the top header rows to exclude the final "Total" column
   let maxCol = 0;
   for (let i = 0; i < Math.min(5, rows.length); i++) {
     const r = rows[i] || [];
@@ -102,7 +113,6 @@ export async function parseDistributionExcel(file: File): Promise<RawParsedRow[]
     }
   }
 
-  // Detect if column 1 is item name (like distribution-sheet-v3 where col 0 is Pricing)
   let nameCol = 1;
   const headerText0 = String(rows[0]?.[0] ?? "").toLowerCase();
   const headerText1 = String(rows[0]?.[1] ?? "").toLowerCase();
@@ -115,15 +125,11 @@ export async function parseDistributionExcel(file: File): Promise<RawParsedRow[]
   for (const row of rows) {
     if (!row || row.length === 0) continue;
     const rawName = String(row[nameCol] ?? "").trim();
-    const low = rawName.toLowerCase();
-    if (!rawName || IGNORED_NAMES.has(low)) continue;
-    // Skip date header rows like "22-Dec-2026 · Tuesday"
-    if (/\d{1,2}-[a-z]{3}-\d{4}/i.test(rawName)) continue;
+    if (isIgnoredSummaryRow(rawName)) continue;
 
-    // Sum store columns STRICTLY excluding the last column (maxCol = Total column)
     let rowSum = 0;
     const startCol = nameCol + 1;
-    const endCol = maxCol; // exclusive: stops BEFORE the final Total column
+    const endCol = maxCol;
     for (let c = startCol; c < endCol; c++) {
       const val = row[c];
       if (typeof val === "number" && Number.isFinite(val)) {
@@ -157,7 +163,7 @@ export async function parseDistributionExcel(file: File): Promise<RawParsedRow[]
 /**
  * Processes parsed rows against:
  * 1. Master Catalog + Temporary mappings
- * 2. Dispatch removal (by mapped is_dispatch flag)
+ * 2. Dispatch removal (by mapped is_dispatch flag) + optional daily overrides
  * 3. Hamper / Combo Expansion (adds parentQty * qty_per_hamper to component item)
  * 4. Reconciliation verification
  */
@@ -166,7 +172,8 @@ export function processDistributionRows(
   masterItems: MasterItem[],
   departments: Department[],
   hamperRules: HamperRule[],
-  tempMappings: Record<string, TempMapping>
+  tempMappings: Record<string, TempMapping>,
+  dispatchOverrides: Record<string, { qty?: number; includeInPo?: boolean; targetDept?: string }> = {}
 ): ProcessingResult {
   const deptById = new Map(departments.map((d) => [d.id, d.name]));
   const itemByNorm = new Map<string, MasterItem>();
@@ -187,7 +194,6 @@ export function processDistributionRows(
   const dispatchLines: ProcessedLine[] = [];
   const hamperExpandedLines: ProcessedLine[] = [];
   const hamperLogs: HamperLogEntry[] = [];
-
   const poMap = new Map<string, ProcessedLine>();
 
   const ensurePoEntry = (
@@ -227,15 +233,17 @@ export function processDistributionRows(
     const category = resolvedMaster?.category || temp?.category || "Other";
     const unit = resolvedMaster?.unit || temp?.unit || "Piece";
     const isDispatch = resolvedMaster ? resolvedMaster.is_dispatch : Boolean(temp?.isDispatch);
+    const override = dispatchOverrides[itemName];
 
-    // Rule: Dispatch items removed from PO
-    if (isDispatch) {
+    // Rule: Dispatch items (editable / optionally moved back to PO for today)
+    if (isDispatch && !override?.includeInPo) {
+      const effectiveQty = override?.qty !== undefined ? override.qty : raw.qty;
       dispatchLines.push({
         itemName,
-        departmentName,
+        departmentName: "Dispatch",
         category,
         unit,
-        sourceQty: raw.qty,
+        sourceQty: effectiveQty,
         addedHamperQty: 0,
         finalPoQty: 0,
         lineType: "dispatch_removed",
@@ -284,10 +292,16 @@ export function processDistributionRows(
       continue;
     }
 
-    // Standard PO item
-    const entry = ensurePoEntry(itemName, departmentName, category, unit);
-    entry.sourceQty += raw.qty;
-    entry.finalPoQty += raw.qty;
+    // Standard PO item (or Dispatch item temporarily included for today)
+    const effectiveDept = override?.includeInPo && override.targetDept
+      ? override.targetDept
+      : departmentName;
+    const effectiveQty = override?.includeInPo && override.qty !== undefined
+      ? override.qty
+      : raw.qty;
+    const entry = ensurePoEntry(itemName, effectiveDept, category, unit);
+    entry.sourceQty += effectiveQty;
+    entry.finalPoQty += effectiveQty;
   }
 
   const poLines = Array.from(poMap.values())
@@ -299,7 +313,6 @@ export function processDistributionRows(
   const hamperAddedQty = poLines.reduce((s, l) => s + l.addedHamperQty, 0);
   const netPoQty = poLines.reduce((s, l) => s + l.finalPoQty, 0);
 
-  // Reconciliation: Excel Row-Sum Total = Dispatch Removed + Expanded Hamper Rows + (Net PO Qty - Added Hamper Qty)
   const expectedTotal = dispatchRemovedQty + hamperExpandedQty + (netPoQty - hamperAddedQty);
   const isBalanced = Math.abs(rawRowSum - expectedTotal) < 0.001;
 
@@ -320,16 +333,19 @@ export function processDistributionRows(
 /**
  * Exports a single department PO matching Bakery.xlsx format:
  * Columns: Category | Name | Quantity | Unit
- * Automatically excludes Quantity = 0 rows.
  */
 export function exportDepartmentExcel(departmentName: string, lines: ProcessedLine[], runDate: string) {
   const rows = lines
-    .filter((l) => l.departmentName === departmentName && l.finalPoQty > 0)
+    .filter((l) =>
+      departmentName === "Dispatch"
+        ? l.lineType === "dispatch_removed" && l.sourceQty > 0
+        : l.departmentName === departmentName && l.finalPoQty > 0
+    )
     .sort((a, b) => a.category.localeCompare(b.category) || a.itemName.localeCompare(b.itemName))
     .map((l) => ({
       Category: l.category,
       Name: l.itemName,
-      Quantity: l.finalPoQty,
+      Quantity: departmentName === "Dispatch" ? l.sourceQty : l.finalPoQty,
       Unit: l.unit,
     }));
 
@@ -339,6 +355,34 @@ export function exportDepartmentExcel(departmentName: string, lines: ProcessedLi
   XLSX.writeFile(wb, `${departmentName}_PO_${runDate}.xlsx`);
 }
 
+/**
+ * Exports ALL departments (+ Dispatch if non-empty) as SEPARATE Excel files,
+ * each named by its department name (e.g., Bakery_PO_2026-12-21.xlsx).
+ */
+export function exportAllDepartmentsExcel(
+  departmentNames: string[],
+  poLines: ProcessedLine[],
+  dispatchLines: ProcessedLine[],
+  runDate: string
+) {
+  const tasks: (() => void)[] = [];
+
+  for (const dept of departmentNames) {
+    const hasItems = poLines.some((l) => l.departmentName === dept && l.finalPoQty > 0);
+    if (!hasItems) continue;
+    tasks.push(() => exportDepartmentExcel(dept, poLines, runDate));
+  }
+
+  if (dispatchLines.some((l) => l.sourceQty > 0)) {
+    tasks.push(() => exportDepartmentExcel("Dispatch", dispatchLines, runDate));
+  }
+
+  // Slight delay between downloads so browsers do not block multiple files
+  tasks.forEach((downloadFn, index) => {
+    setTimeout(downloadFn, index * 300);
+  });
+}
+
 // ==================== BULK TEMPLATE & IMPORT HELPERS ====================
 
 function parseBoolFlag(val: unknown): boolean {
@@ -346,9 +390,6 @@ function parseBoolFlag(val: unknown): boolean {
   return s === "yes" || s === "true" || s === "1" || s === "y";
 }
 
-/**
- * 1. Departments Bulk Template & Parser
- */
 export function downloadDepartmentsTemplate() {
   const rows = [
     { Name: "Bakery" },
@@ -375,9 +416,6 @@ export async function parseDepartmentsExcel(file: File): Promise<string[]> {
   return Array.from(names);
 }
 
-/**
- * 2. Master Item Catalog Bulk Template & Parser
- */
 export function downloadItemsTemplate() {
   const rows = [
     {
@@ -438,9 +476,6 @@ export async function parseItemsExcel(file: File): Promise<BulkItemRow[]> {
   return result;
 }
 
-/**
- * 3. Hamper / Combo Rules Bulk Template & Parser
- */
 export function downloadHamperRulesTemplate() {
   const rows = [
     {
