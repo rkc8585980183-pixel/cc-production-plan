@@ -319,6 +319,23 @@ export default function AppPage() {
     }
   }
 
+  const unmappedRows = useMemo(() => {
+    const known = new Set(items.map((i) => normalizeName(i.name)));
+    return rawRows.filter((r) => !known.has(normalizeName(r.itemName)) && !tempMappings[r.itemName]);
+  }, [rawRows, items, tempMappings]);
+
+  const result: ProcessingResult | null = useMemo(() => {
+    if (!rawRows.length) return null;
+    return processDistributionRows(
+      rawRows,
+      items,
+      departments,
+      hamperRules,
+      tempMappings,
+      dispatchOverrides
+    );
+  }, [rawRows, items, departments, hamperRules, tempMappings, dispatchOverrides]);
+
   function broadcastActivity(action: string, details: string) {
     setLastLiveAction(`${action}: ${details}`);
     const ch = liveChannelRef.current;
@@ -535,23 +552,6 @@ export default function AppPage() {
     setStatusMsg("Daily import cleared. Ready for a fresh upload.");
     broadcastActivity("Reset Import", "Cleared today's draft import");
   }
-
-  const unmappedRows = useMemo(() => {
-    const known = new Set(items.map((i) => normalizeName(i.name)));
-    return rawRows.filter((r) => !known.has(normalizeName(r.itemName)) && !tempMappings[r.itemName]);
-  }, [rawRows, items, tempMappings]);
-
-  const result: ProcessingResult | null = useMemo(() => {
-    if (!rawRows.length) return null;
-    return processDistributionRows(
-      rawRows,
-      items,
-      departments,
-      hamperRules,
-      tempMappings,
-      dispatchOverrides
-    );
-  }, [rawRows, items, departments, hamperRules, tempMappings, dispatchOverrides]);
 
   const existingRunForDate = useMemo(
     () => runs.find((r) => r.run_date === runDate),
