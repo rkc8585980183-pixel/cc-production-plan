@@ -1,4 +1,4 @@
-import * as XLSX from "xlsx";
+import * as XLSX from "xlsx-js-style";
 import {
   Department,
   HamperLogEntry,
@@ -235,23 +235,7 @@ export function processDistributionRows(
     const isDispatch = resolvedMaster ? resolvedMaster.is_dispatch : Boolean(temp?.isDispatch);
     const override = dispatchOverrides[itemName];
 
-    // Rule: Dispatch items (editable / optionally moved back to PO for today)
-    if (isDispatch && !override?.includeInPo) {
-      const effectiveQty = override?.qty !== undefined ? override.qty : raw.qty;
-      dispatchLines.push({
-        itemName,
-        departmentName: "Dispatch",
-        category,
-        unit,
-        sourceQty: effectiveQty,
-        addedHamperQty: 0,
-        finalPoQty: 0,
-        lineType: "dispatch_removed",
-      });
-      continue;
-    }
-
-    // Rule: Hamper / Combo expansion
+    // Rule: Hamper / Combo expansion (RUNS BEFORE Dispatch check so hampers marked as Dispatch still expand!)
     const rules = resolvedMaster ? rulesByParentId.get(resolvedMaster.id) || [] : [];
     if (rules.length > 0) {
       const keepParent = rules.some((r) => r.keep_parent_in_po);
@@ -289,6 +273,22 @@ export function processDistributionRows(
           lineType: "hamper_expanded",
         });
       }
+      continue;
+    }
+
+    // Rule: Dispatch items (editable / optionally moved back to PO for today)
+    if (isDispatch && !override?.includeInPo) {
+      const effectiveQty = override?.qty !== undefined ? override.qty : raw.qty;
+      dispatchLines.push({
+        itemName,
+        departmentName: "Dispatch",
+        category,
+        unit,
+        sourceQty: effectiveQty,
+        addedHamperQty: 0,
+        finalPoQty: 0,
+        lineType: "dispatch_removed",
+      });
       continue;
     }
 
@@ -350,6 +350,26 @@ export function exportDepartmentExcel(departmentName: string, lines: ProcessedLi
     }));
 
   const ws = XLSX.utils.json_to_sheet(rows);
+
+  // Color & style first row (header row: Category | Name | Quantity | Unit)
+  const headerCols = ["A1", "B1", "C1", "D1"];
+  const headerBg = departmentName === "Dispatch" ? "B45309" : "1E3A5F";
+  for (const addr of headerCols) {
+    if (!ws[addr]) continue;
+    ws[addr].s = {
+      fill: { fgColor: { rgb: headerBg } },
+      font: { bold: true, color: { rgb: "FFFFFF" }, sz: 11 },
+      alignment: { horizontal: addr === "C1" ? "right" : "left", vertical: "center" },
+      border: {
+        top: { style: "thin", color: { rgb: "CBD5E1" } },
+        bottom: { style: "thin", color: { rgb: "CBD5E1" } },
+        left: { style: "thin", color: { rgb: "CBD5E1" } },
+        right: { style: "thin", color: { rgb: "CBD5E1" } },
+      },
+    };
+  }
+  ws["!cols"] = [{ wch: 20 }, { wch: 42 }, { wch: 12 }, { wch: 12 }];
+
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, "Sheet1");
   XLSX.writeFile(wb, `${departmentName}_PO_${runDate}.xlsx`);
