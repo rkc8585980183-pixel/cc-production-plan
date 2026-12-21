@@ -402,6 +402,637 @@ export default function AppPage() {
   // Subscribe to Supabase Realtime (Presence + Live Broadcast + Postgres DB Sync)
   useEffect(() => {
     if (!sessionEmail) {
+      setLiveUsers([]);
+      setLiveConnected(false);
+      return;
+    }
+
+    const channel = supabase.channel("bakery_live_workspace", {
+      config: { presence: { key: sessionEmail } },
+    });
+
+    channel
+      .on("presence", { event: "sync" }, () => {
+        const state = channel.presenceState<LiveUserPresence>();
+        const users: LiveUserPresence[] = [];
+        Object.values(state).forEach((entries) => {
+          if (entries && entries[0]) users.push(entries[0]);
+        });
+        users.sort((a, b) => a.email.localeCompare(b.email));
+        setLiveUsers(users);
+      })
+      .on("broadcast", { event: "live_activity" }, ({ payload }) => {
+        if (!payload) return;
+        const evt = payload as LiveActivityEvent;
+        setLiveFeed((prev) => {
+          if (prev.some((x) => x.id === evt.id)) return prev;
+          return [evt, ...prev].slice(0, 40);
+        });
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "items" }, () => {
+        loadAllData(profile?.id);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "departments" }, () => {
+        loadAllData(profile?.id);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "hamper_rules" }, () => {
+        loadAllData(profile?.id);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "daily_runs" }, () => {
+        loadAllData(profile?.id);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "audit_logs" }, () => {
+        loadAllData(profile?.id);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "po_snapshots" }, () => {
+        loadAllData(profile?.id);
+      })
+      .subscribe(async (status) => {
+        if (status === "SUBSCRIBED") {
+          setLiveConnected(true);
+          await channel.track({
+            email: sessionEmail,
+            role: profile?.role || "planner",
+            tab,
+            lastAction: lastLiveAction,
+            updatedAt: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+            rawRowSum: result?.rawRowSum ?? 0,
+            dispatchQty: result?.dispatchRemovedQty ?? 0,
+            netPoQty: result?.netPoQty ?? 0,
+            isBalanced: result?.isBalanced ?? true,
+          });
+        } else if (status === "CLOSED" || status === "CHANNEL_ERROR") {
+          setLiveConnected(false);
+        }
+      });
+
+    liveChannelRef.current = channel;
+
+    return () => {
+      liveChannelRef.current = null;
+      supabase.removeChannel(channel);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionEmail, profile?.role]);
+
+  // Update presence whenever user switches tab, updates action, or draft totals change
+  useEffect(() => {
+    const ch = liveChannelRef.current;
+    if (!ch || !sessionEmail || !liveConnected) return;
+    ch.track({
+      email: sessionEmail,
+      role: profile?.role || "planner",
+      tab,
+      lastAction: lastLiveAction,
+      updatedAt: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+      rawRowSum: result?.rawRowSum ?? 0,
+      dispatchQty: result?.dispatchRemovedQty ?? 0,
+      netPoQty: result?.netPoQty ?? 0,
+      isBalanced: result?.isBalanced ?? true,
+    });
+  }, [tab, lastLiveAction, result?.rawRowSum, result?.dispatchRemovedQty, result?.netPoQty, result?.isBalanced, liveConnected, sessionEmail, profile?.role]);
+
+  async function savePoSnapshot(
+    action: PoSnapshot["action"],
+    note: string,
+    overrideRows?: RawParsedRow[],
+    overrideTempMappings?: Record<string, TempMapping>,
+    overrideDispatchOverrides?: Record<string, { qty?: number; includeInPo?: boolean; targetDept?: string }>
+  ) {
+    const snapRows = overrideRows ?? rawRows;
+    if (!snapRows.length) return;
+    const snapTemp = overrideTempMappings ?? tempMappings;
+    const snapDisp = overrideDispatchOverrides ?? dispatchOverrides;
+    const computed = processDistributionRows(
+      snapRows,
+      items,
+      departments,
+      hamperRules,
+      snapTemp,
+      snapDisp
+    );
+    const now = new Date();
+    const expires = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    const snapRecord = {
+      run_date: runDate,
+      action,
+      actor_email: sessionEmail || "unknown",
+      actor_role: profile?.role || "planner",
+      note,
+      raw_row_sum: computed.rawRowSum,
+      dispatch_qty: computed.dispatchRemovedQty,
+      net_po_qty: computed.netPoQty,
+      is_balanced: computed.isBalanced,
+      raw_rows: snapRows,
+      temp_mappings: snapTemp,
+      dispatch_overrides: snapDisp,
+      created_at: now.toISOString(),
+      expires_at: expires.toISOString(),
+    };
+
+    const { data, error } = await supabase.from("po_snapshots").insert(snapRecord).select().single();
+    const finalSnap: PoSnapshot = {
+      ...snapRecord,
+      id: data?.id || `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    };
+    if (error) {
+      // Still persist locally if SQL table hasn't been created yet
+      try {
+        const rawLocal = localStorage.getItem(SNAPSHOT_LOCAL_KEY);
+        const list: PoSnapshot[] = rawLocal ? JSON.parse(rawLocal) : [];
+        const active = [finalSnap, ...list].filter((s) => new Date(s.expires_at).getTime() > Date.now()).slice(0, 50);
+        localStorage.setItem(SNAPSHOT_LOCAL_KEY, JSON.stringify(active));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setSnapshots((prev) => [finalSnap, ...prev.filter((s) => s.id !== finalSnap.id)].slice(0, 100));
+  }
+
+  async function handleRollbackSnapshot(snap: PoSnapshot) {
+    if (!confirm(`Rollback to this version from ${new Date(snap.created_at).toLocaleString("en-IN")} (${snap.action} by ${snap.actor_email})?`)) {
+      return;
+    }
+    setRunDate(snap.run_date);
+    setRawRows(snap.raw_rows || []);
+    setTempMappings(snap.temp_mappings || {});
+    setDispatchOverrides(snap.dispatch_overrides || {});
+    setStatusMsg(
+      `Rolled back to snapshot (${snap.action}) from ${new Date(snap.created_at).toLocaleTimeString("en-IN")} by ${snap.actor_email}.`
+    );
+    broadcastActivity(
+      "Rollback Restore",
+      `Restored ${snap.run_date} (${snap.action}) | Net PO: ${snap.net_po_qty}`
+    );
+    await savePoSnapshot(
+      "ROLLBACK_RESTORE",
+      `Restored snapshot from ${new Date(snap.created_at).toLocaleTimeString("en-IN")} (${snap.actor_email})`,
+      snap.raw_rows || [],
+      snap.temp_mappings || {},
+      snap.dispatch_overrides || {}
+    );
+    setTab("export");
+  }
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError("");
+    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    if (error) setAuthError(error.message);
+  }
+
+  async function handleLogout() {
+    await supabase.auth.signOut();
+  }
+
+  async function handleResetImport() {
+    if (!confirm("Clear today's imported distribution plan and reset? (A 24-hour backup will be saved for Super Admin.)")) return;
+    await savePoSnapshot("RESET_DELETE", `Deleted/reset draft (${rawRows.length} items)`);
+    setRawRows([]);
+    setTempMappings({});
+    setDispatchOverrides({});
+    localStorage.removeItem(`${STORAGE_KEY_PREFIX}${todayStr()}`);
+    setStatusMsg("Daily import cleared. Ready for a fresh upload.");
+    broadcastActivity("Reset Import", "Cleared today's draft import");
+  }
+
+  const existingRunForDate = useMemo(
+    () => runs.find((r) => r.run_date === runDate),
+    [runs, runDate]
+  );
+  const isLocked = existingRunForDate?.status === "finalized";
+
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStatusMsg("");
+    const parsed = await parseDistributionExcel(file);
+    setRawRows(parsed);
+    setTempMappings({});
+    setDispatchOverrides({});
+    const known = new Set(items.map((i) => normalizeName(i.name)));
+    const hasUnknown = parsed.some((r) => !known.has(normalizeName(r.itemName)));
+    if (hasUnknown) {
+      setShowUnmappedModal(true);
+    }
+    setStatusMsg(`Imported ${parsed.length} items (Total & "All groups" summary rows removed).`);
+    broadcastActivity("Excel Upload", `Uploaded ${file.name} (${parsed.length} items)`);
+    await savePoSnapshot("UPLOAD", `Uploaded ${file.name} (${parsed.length} items)`, parsed, {}, {});
+    e.target.value = "";
+  }
+
+  async function saveUnmappedItem(rawName: string, draft: TempMapping) {
+    if (draft.savePermanent && !draft.mappedToExistingName) {
+      const dept = departments.find((d) => d.name === draft.departmentName);
+      const { error } = await supabase.from("items").insert({
+        name: rawName,
+        department_id: dept?.id || null,
+        category: draft.category || "Other",
+        unit: draft.unit || "Piece",
+        is_dispatch: draft.isDispatch,
+      });
+      if (error) {
+        alert("Error saving permanent item: " + error.message);
+        return;
+      }
+      await loadAllData(profile?.id);
+    } else {
+      setTempMappings((prev) => ({ ...prev, [rawName]: draft }));
+    }
+  }
+
+  async function handleSaveEditedItem(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingItem) return;
+    const { error } = await supabase
+      .from("items")
+      .update({
+        name: editingItem.name.trim(),
+        department_id: editingItem.department_id || null,
+        category: editingItem.category.trim() || "Other",
+        unit: editingItem.unit.trim() || "Piece",
+        is_dispatch: editingItem.is_dispatch,
+      })
+      .eq("id", editingItem.id);
+    if (error) {
+      alert("Update failed: " + error.message);
+      return;
+    }
+    setEditingItem(null);
+    setStatusMsg(`Updated item "${editingItem.name}".`);
+    broadcastActivity("Edit Item", `Updated "${editingItem.name}" (${editingItem.category})`);
+    await loadAllData(profile?.id);
+  }
+
+  function toggleExportDept(name: string) {
+    setSelectedExportDepts((prev) =>
+      prev.includes(name) ? prev.filter((d) => d !== name) : [...prev, name]
+    );
+  }
+
+  async function handleMoveDispatchPermanent(e: React.FormEvent) {
+    e.preventDefault();
+    if (!movingDispatchItem) return;
+    const { itemName, department_id, category, unit, qty } = movingDispatchItem;
+    if (!department_id) {
+      alert("Please select a department.");
+      return;
+    }
+
+    const existing = items.find((i) => normalizeName(i.name) === normalizeName(itemName));
+    if (existing) {
+      const { error } = await supabase
+        .from("items")
+        .update({
+          department_id,
+          category: category.trim() || "Other",
+          unit: unit.trim() || existing.unit || "Piece",
+          is_dispatch: false,
+        })
+        .eq("id", existing.id);
+      if (error) {
+        alert("Failed to move item permanently: " + error.message);
+        return;
+      }
+    } else {
+      const { error } = await supabase.from("items").insert({
+        name: itemName,
+        department_id,
+        category: category.trim() || "Other",
+        unit: unit.trim() || "Piece",
+        is_dispatch: false,
+      });
+      if (error) {
+        alert("Failed to save item permanently: " + error.message);
+        return;
+      }
+    }
+
+    // Clear any temporary override for this item so Master Catalog rule takes over immediately
+    setDispatchOverrides((prev) => {
+      const next = { ...prev };
+      delete next[itemName];
+      return next;
+    });
+
+    // If user also edited qty for today, update rawRows qty
+    setRawRows((prev) =>
+      prev.map((r) =>
+        normalizeName(r.itemName) === normalizeName(itemName) ? { ...r, qty } : r
+      )
+    );
+
+    const targetDeptName = departments.find((d) => d.id === department_id)?.name || "Department";
+    setMovingDispatchItem(null);
+    setStatusMsg(
+      `"${itemName}" permanently removed from Dispatch and added to ${targetDeptName} (${category.trim() || "Other"}).`
+    );
+    broadcastActivity("Moved from Dispatch", `"${itemName}" -> ${targetDeptName} (${category.trim() || "Other"})`);
+    await savePoSnapshot("DISPATCH_MOVE", `Moved "${itemName}" to ${targetDeptName} (${category.trim() || "Other"})`);
+    await loadAllData(profile?.id);
+  }
+
+  async function handleFinalizeRun() {
+    if (!result || !result.isBalanced) return;
+    if (isLocked) {
+      alert("This date is already locked. Ask Admin to unlock first.");
+      return;
+    }
+
+    const { data: run, error } = await supabase
+      .from("daily_runs")
+      .upsert(
+        {
+          run_date: runDate,
+          status: "finalized",
+          raw_row_sum: result.rawRowSum,
+          dispatch_removed_qty: result.dispatchRemovedQty,
+          hamper_expanded_qty: result.hamperExpandedQty,
+          hamper_added_qty: result.hamperAddedQty,
+          net_po_qty: result.netPoQty,
+          is_balanced: result.isBalanced,
+          created_by: sessionEmail,
+          locked_by: sessionEmail,
+          locked_at: new Date().toISOString(),
+        },
+        { onConflict: "run_date" }
+      )
+      .select()
+      .single();
+
+    if (error || !run) {
+      alert("Save failed: " + error?.message);
+      return;
+    }
+
+    await supabase.from("daily_run_lines").delete().eq("run_id", run.id);
+    const allLines = [
+      ...result.poLines,
+      ...result.dispatchLines,
+      ...result.hamperExpandedLines,
+    ].map((l) => ({
+      run_id: run.id,
+      item_name: l.itemName,
+      department_name: l.departmentName,
+      category: l.category,
+      unit: l.unit,
+      source_qty: l.sourceQty,
+      added_hamper_qty: l.addedHamperQty,
+      final_po_qty: l.finalPoQty,
+      line_type: l.lineType,
+    }));
+
+    if (allLines.length) {
+      await supabase.from("daily_run_lines").insert(allLines);
+    }
+
+    await supabase.from("audit_logs").insert({
+      run_id: run.id,
+      action: "FINALIZE_LOCK",
+      actor_email: sessionEmail,
+      details: `Locked ${runDate} | Raw=${result.rawRowSum}, Dispatch=${result.dispatchRemovedQty}, Net PO=${result.netPoQty}`,
+    });
+
+    setStatusMsg(`Date ${runDate} finalized and LOCKED.`);
+    broadcastActivity("Finalize PO", `Locked ${runDate} | Net PO: ${result.netPoQty}`);
+    await savePoSnapshot("FINALIZE_LOCK", `Finalized & Locked ${runDate} (Net PO: ${result.netPoQty})`);
+    await loadAllData(profile?.id);
+  }
+
+  async function handleUnlockRun(run: DailyRun) {
+    if (!isAdmin) return;
+    await supabase
+      .from("daily_runs")
+      .update({ status: "draft", locked_by: null, locked_at: null })
+      .eq("id", run.id);
+    await supabase.from("audit_logs").insert({
+      run_id: run.id,
+      action: "ADMIN_UNLOCK",
+      actor_email: sessionEmail,
+      details: `Unlocked ${run.run_date}`,
+    });
+    await loadAllData(profile?.id);
+  }
+
+  async function handleAddDepartment(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newDeptName.trim()) return;
+    const { error } = await supabase.from("departments").insert({ name: newDeptName.trim() });
+    if (error) alert(error.message);
+    else {
+      setNewDeptName("");
+      await loadAllData(profile?.id);
+    }
+  }
+
+  async function handleAddItem(e: React.FormEvent) {
+    e.preventDefault();
+    if (!itemForm.name.trim()) return;
+    const { error } = await supabase.from("items").insert({
+      name: itemForm.name.trim(),
+      department_id: itemForm.department_id || null,
+      category: itemForm.category.trim() || "Other",
+      unit: itemForm.unit.trim() || "Piece",
+      is_dispatch: itemForm.is_dispatch,
+    });
+    if (error) alert(error.message);
+    else {
+      setItemForm((f) => ({ ...f, name: "", is_dispatch: false }));
+      await loadAllData(profile?.id);
+    }
+  }
+
+  async function toggleDispatchItem(item: MasterItem) {
+    await supabase.from("items").update({ is_dispatch: !item.is_dispatch }).eq("id", item.id);
+    await loadAllData(profile?.id);
+  }
+
+  async function deleteItem(id: string) {
+    if (!confirm("Delete this item?")) return;
+    await supabase.from("items").delete().eq("id", id);
+    await loadAllData(profile?.id);
+  }
+
+  async function handleAddHamperRule(e: React.FormEvent) {
+    e.preventDefault();
+    if (!hamperForm.parent_item_id || !hamperForm.component_item_id) return;
+    const { error } = await supabase.from("hamper_rules").insert({
+      parent_item_id: hamperForm.parent_item_id,
+      component_item_id: hamperForm.component_item_id,
+      qty_per_hamper: Number(hamperForm.qty_per_hamper) || 1,
+      keep_parent_in_po: hamperForm.keep_parent_in_po,
+    });
+    if (error) alert(error.message);
+    else await loadAllData(profile?.id);
+  }
+
+  async function deleteHamperRule(id: string) {
+    await supabase.from("hamper_rules").delete().eq("id", id);
+    await loadAllData(profile?.id);
+  }
+
+  async function handleCreateUser(e: React.FormEvent) {
+    e.preventDefault();
+    const res = await fetch("/api/admin/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(newUserForm),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.error || "Failed to create user.");
+      return;
+    }
+    setStatusMsg(`User "${newUserForm.email}" created successfully.`);
+    setNewUserForm({
+      email: "",
+      password: "",
+      full_name: "",
+      role: "planner",
+      allowed_tabs: ["dashboard", "import", "export", "catalog", "hampers", "history"],
+    });
+    await loadAllData(profile?.id);
+  }
+
+  async function handleUpdateUserAccess(user: Profile, role: UserRole, allowed_tabs: AppTab[]) {
+    const { error } = await supabase
+      .from("profiles")
+      .update({ role, allowed_tabs })
+      .eq("id", user.id);
+    if (error) {
+      alert("Failed updating access: " + error.message);
+      return;
+    }
+    setStatusMsg(`Updated access for ${user.email}.`);
+    await loadAllData(profile?.id);
+  }
+
+  async function handleBulkDepartmentsImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const names = await parseDepartmentsExcel(file);
+    if (!names.length) {
+      alert("No valid department names found in Excel.");
+      e.target.value = "";
+      return;
+    }
+    const payload = names.map((name) => ({ name }));
+    const { error } = await supabase.from("departments").upsert(payload, { onConflict: "name" });
+    if (error) alert("Bulk department import failed: " + error.message);
+    else setStatusMsg(`Bulk imported ${names.length} department(s).`);
+    await loadAllData(profile?.id);
+    e.target.value = "";
+  }
+
+  async function handleBulkItemsImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const rows = await parseItemsExcel(file);
+    if (!rows.length) {
+      alert("No valid items found in Excel.");
+      e.target.value = "";
+      return;
+    }
+
+    const deptMap = new Map(departments.map((d) => [normalizeName(d.name), d.id]));
+    const missingDepts = Array.from(
+      new Set(
+        rows
+          .map((r) => r.departmentName)
+          .filter((name) => name && !deptMap.has(normalizeName(name)))
+      )
+    );
+    if (missingDepts.length > 0) {
+      const { data: createdDepts, error: dErr } = await supabase
+        .from("departments")
+        .upsert(
+          missingDepts.map((name) => ({ name })),
+          { onConflict: "name" }
+        )
+        .select();
+      if (dErr) {
+        alert("Failed creating departments: " + dErr.message);
+        e.target.value = "";
+        return;
+      }
+      if (createdDepts) {
+        for (const d of createdDepts) deptMap.set(normalizeName(d.name), d.id);
+      }
+    }
+
+    const payload = rows.map((r) => ({
+      name: r.name,
+      department_id: deptMap.get(normalizeName(r.departmentName)) || null,
+      category: r.category,
+      unit: r.unit,
+      is_dispatch: r.isDispatch,
+    }));
+
+    const { error } = await supabase.from("items").upsert(payload, { onConflict: "name" });
+    if (error) alert("Bulk item import failed: " + error.message);
+    else setStatusMsg(`Bulk imported / updated ${payload.length} master item(s).`);
+    await loadAllData(profile?.id);
+    e.target.value = "";
+  }
+
+  async function handleBulkHamperRulesImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const rows = await parseHamperRulesExcel(file);
+    if (!rows.length) {
+      alert("No valid hamper rules found in Excel.");
+      e.target.value = "";
+      return;
+    }
+
+    const itemMap = new Map(items.map((i) => [normalizeName(i.name), i.id]));
+    const payload: {
+      parent_item_id: string;
+      component_item_id: string;
+      qty_per_hamper: number;
+      keep_parent_in_po: boolean;
+    }[] = [];
+    const skipped: string[] = [];
+
+    for (const r of rows) {
+      const parentId = itemMap.get(normalizeName(r.parentName));
+      const compId = itemMap.get(normalizeName(r.componentName));
+      if (!parentId || !compId) {
+        skipped.push(`${r.parentName} -> ${r.componentName}`);
+        continue;
+      }
+      payload.push({
+        parent_item_id: parentId,
+        component_item_id: compId,
+        qty_per_hamper: r.qtyPerHamper,
+        keep_parent_in_po: r.keepParentInPo,
+      });
+    }
+
+    if (payload.length > 0) {
+      const { error } = await supabase
+        .from("hamper_rules")
+        .upsert(payload, { onConflict: "parent_item_id,component_item_id" });
+      if (error) {
+        alert("Bulk hamper import failed: " + error.message);
+        e.target.value = "";
+        return;
+      }
+    }
+
+    setStatusMsg(
+      `Bulk imported ${payload.length} hamper rule(s).` +
+        (skipped.length ? ` Skipped ${skipped.length} (item not found in Master Catalog).` : "")
+    );
+    await loadAllData(profile?.id);
+    e.target.value = "";
+  }
+
+  if (authLoading) {
+    return <div className="p-10 text-center text-slate-500">Loading...</div>;
+  }
+
+  if (!sessionEmail) {
     return (
       <div className="flex min-h-screen items-center justify-center p-4" style={{ backgroundColor: "var(--bg-canvas)" }}>
         <form
