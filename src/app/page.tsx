@@ -1,0 +1,1111 @@
+"use client";
+
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  CheckCircle2,
+  Database,
+  Download,
+  FileSpreadsheet,
+  GitMerge,
+  History,
+  Layers,
+  LayoutDashboard,
+  Lock,
+  LogOut,
+  Plus,
+  Trash2,
+  Unlock,
+  Upload,
+  AlertTriangle,
+} from "lucide-react";
+import { supabase } from "@/lib/supabase";
+import {
+  AuditLog,
+  DailyRun,
+  Department,
+  HamperRule,
+  MasterItem,
+  ProcessingResult,
+  Profile,
+  RawParsedRow,
+  TempMapping,
+} from "@/lib/types";
+import {
+  exportDepartmentExcel,
+  findFuzzyMatches,
+  normalizeName,
+  parseDistributionExcel,
+  processDistributionRows,
+} from "@/lib/excel-engine";
+
+type Tab = "dashboard" | "import" | "export" | "catalog" | "hampers" | "departments" | "history";
+
+export default function AppPage() {
+  const [sessionEmail, setSessionEmail] = useState<string | null>(null);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+
+  const [tab, setTab] = useState<Tab>("dashboard");
+  const [departments, setDepartments] = useState<Department[]>([]);
+  const [items, setItems] = useState<MasterItem[]>([]);
+  const [hamperRules, setHamperRules] = useState<HamperRule[]>([]);
+  const [runs, setRuns] = useState<DailyRun[]>([]);
+  const [logs, setLogs] = useState<AuditLog[]>([]);
+
+  // Daily import state
+  const [runDate, setRunDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [rawRows, setRawRows] = useState<RawParsedRow[]>([]);
+  const [tempMappings, setTempMappings] = useState<Record<string, TempMapping>>({});
+  const [showUnmappedModal, setShowUnmappedModal] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string>("");
+
+  // Forms
+  const [newDeptName, setNewDeptName] = useState("");
+  const [itemForm, setItemForm] = useState({
+    name: "",
+    department_id: "",
+    category: "Cakes",
+    unit: "Piece",
+    is_dispatch: false,
+  });
+  const [hamperForm, setHamperForm] = useState({
+    parent_item_id: "",
+    component_item_id: "",
+    qty_per_hamper: "1",
+    keep_parent_in_po: false,
+  });
+
+  const [activeExportDept, setActiveExportDept] = useState<string>("Bakery");
+
+  const isAdmin = profile?.role === "admin";
+  const isViewer = profile?.role === "viewer";
+
+  useEffect(() => {
+    const init = async () => {
+      const { data } = await supabase.auth.getSession();
+      if (data.session?.user) {
+        setSessionEmail(data.session.user.email || null);
+        await loadAllData(data.session.user.id);
+      }
+      setAuthLoading(false);
+    };
+    init();
+
+    const { data: sub } = supabase.auth.onAuthStateChange(async (_event, session) => {
+      if (session?.user) {
+        setSessionEmail(session.user.email || null);
+        await loadAllData(session.user.id);
+      } else {
+        setSessionEmail(null);
+        setProfile(null);
+      }
+    });
+    return () => sub.subscription.unsubscribe();
+  }, []);
+
+  async function loadAllData(userId?: string) {
+    const [dRes, iRes, hRes, rRes, lRes] = await Promise.all([
+      supabase.from("departments").select("*").order("name"),
+      supabase.from("items").select("*").order("name"),
+      supabase.from("hamper_rules").select("*"),
+      supabase.from("daily_runs").select("*").order("run_date", { ascending: false }).limit(30),
+      supabase.from("audit_logs").select("*").order("created_at", { ascending: false }).limit(50),
+    ]);
+    if (dRes.data) {
+      setDepartments(dRes.data);
+      if (!itemForm.department_id && dRes.data[0]) {
+        setItemForm((f) => ({ ...f, department_id: dRes.data[0].id }));
+      }
+      if (!activeExportDept && dRes.data[0]) setActiveExportDept(dRes.data[0].name);
+    }
+    if (iRes.data) setItems(iRes.data);
+    if (hRes.data) setHamperRules(hRes.data);
+    if (rRes.data) setRuns(rRes.data);
+    if (lRes.data) setLogs(lRes.data);
+
+    if (userId) {
+      const pRes = await supabase.from("profiles").select("*").eq("id", userId).single();
+      if (pRes.data) setProfile(pRes.data as Profile);
+    }
+  }
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError("");
+    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    if (error) setAuthError(error.message);
+  }
+
+  async function handleLogout() {
+    await supabase.auth.signOut();
+  }
+
+  // Unmapped items check
+  const unmappedRows = useMemo(() => {
+    const known = new Set(items.map((i) => normalizeName(i.name)));
+    return rawRows.filter((r) => !known.has(normalizeName(r.itemName)) && !tempMappings[r.itemName]);
+  }, [rawRows, items, tempMappings]);
+
+  // Live processing result
+  const result: ProcessingResult | null = useMemo(() => {
+    if (!rawRows.length) return null;
+    return processDistributionRows(rawRows, items, departments, hamperRules, tempMappings);
+  }, [rawRows, items, departments, hamperRules, tempMappings]);
+
+  const existingRunForDate = useMemo(
+    () => runs.find((r) => r.run_date === runDate),
+    [runs, runDate]
+  );
+  const isLocked = existingRunForDate?.status === "finalized";
+
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setStatusMsg("");
+    const parsed = await parseDistributionExcel(file);
+    setRawRows(parsed);
+    setTempMappings({});
+    const known = new Set(items.map((i) => normalizeName(i.name)));
+    const hasUnknown = parsed.some((r) => !known.has(normalizeName(r.itemName)));
+    if (hasUnknown) {
+      setShowUnmappedModal(true);
+    }
+    setStatusMsg(`Imported ${parsed.length} items (last Total column ignored, row sums calculated).`);
+    e.target.value = "";
+  }
+
+  async function saveUnmappedItem(
+    rawName: string,
+    draft: TempMapping
+  ) {
+    if (draft.savePermanent && !draft.mappedToExistingName) {
+      const dept = departments.find((d) => d.name === draft.departmentName);
+      const { error } = await supabase.from("items").insert({
+        name: rawName,
+        department_id: dept?.id || null,
+        category: draft.category || "Other",
+        unit: draft.unit || "Piece",
+        is_dispatch: draft.isDispatch,
+      });
+      if (error) {
+        alert("Error saving permanent item: " + error.message);
+        return;
+      }
+      await loadAllData(profile?.id);
+    } else {
+      setTempMappings((prev) => ({ ...prev, [rawName]: draft }));
+    }
+  }
+
+  async function handleFinalizeRun() {
+    if (!result || !result.isBalanced) return;
+    if (isLocked) {
+      alert("This date is already locked. Ask Admin to unlock first.");
+      return;
+    }
+
+    const { data: run, error } = await supabase
+      .from("daily_runs")
+      .upsert(
+        {
+          run_date: runDate,
+          status: "finalized",
+          raw_row_sum: result.rawRowSum,
+          dispatch_removed_qty: result.dispatchRemovedQty,
+          hamper_expanded_qty: result.hamperExpandedQty,
+          hamper_added_qty: result.hamperAddedQty,
+          net_po_qty: result.netPoQty,
+          is_balanced: result.isBalanced,
+          created_by: sessionEmail,
+          locked_by: sessionEmail,
+          locked_at: new Date().toISOString(),
+        },
+        { onConflict: "run_date" }
+      )
+      .select()
+      .single();
+
+    if (error || !run) {
+      alert("Save failed: " + error?.message);
+      return;
+    }
+
+    await supabase.from("daily_run_lines").delete().eq("run_id", run.id);
+    const allLines = [
+      ...result.poLines,
+      ...result.dispatchLines,
+      ...result.hamperExpandedLines,
+    ].map((l) => ({
+      run_id: run.id,
+      item_name: l.itemName,
+      department_name: l.departmentName,
+      category: l.category,
+      unit: l.unit,
+      source_qty: l.sourceQty,
+      added_hamper_qty: l.addedHamperQty,
+      final_po_qty: l.finalPoQty,
+      line_type: l.lineType,
+    }));
+
+    if (allLines.length) {
+      await supabase.from("daily_run_lines").insert(allLines);
+    }
+
+    await supabase.from("audit_logs").insert({
+      run_id: run.id,
+      action: "FINALIZE_LOCK",
+      actor_email: sessionEmail,
+      details: `Locked ${runDate} | Raw=${result.rawRowSum}, Dispatch=${result.dispatchRemovedQty}, Net PO=${result.netPoQty}`,
+    });
+
+    setStatusMsg(`Date ${runDate} finalized and LOCKED.`);
+    await loadAllData(profile?.id);
+  }
+
+  async function handleUnlockRun(run: DailyRun) {
+    if (!isAdmin) return;
+    await supabase
+      .from("daily_runs")
+      .update({ status: "draft", locked_by: null, locked_at: null })
+      .eq("id", run.id);
+    await supabase.from("audit_logs").insert({
+      run_id: run.id,
+      action: "ADMIN_UNLOCK",
+      actor_email: sessionEmail,
+      details: `Unlocked ${run.run_date}`,
+    });
+    await loadAllData(profile?.id);
+  }
+
+  async function handleAddDepartment(e: React.FormEvent) {
+    e.preventDefault();
+    if (!newDeptName.trim()) return;
+    const { error } = await supabase.from("departments").insert({ name: newDeptName.trim() });
+    if (error) alert(error.message);
+    else {
+      setNewDeptName("");
+      await loadAllData(profile?.id);
+    }
+  }
+
+  async function handleAddItem(e: React.FormEvent) {
+    e.preventDefault();
+    if (!itemForm.name.trim()) return;
+    const { error } = await supabase.from("items").insert({
+      name: itemForm.name.trim(),
+      department_id: itemForm.department_id || null,
+      category: itemForm.category.trim() || "Other",
+      unit: itemForm.unit.trim() || "Piece",
+      is_dispatch: itemForm.is_dispatch,
+    });
+    if (error) alert(error.message);
+    else {
+      setItemForm((f) => ({ ...f, name: "", is_dispatch: false }));
+      await loadAllData(profile?.id);
+    }
+  }
+
+  async function toggleDispatchItem(item: MasterItem) {
+    await supabase.from("items").update({ is_dispatch: !item.is_dispatch }).eq("id", item.id);
+    await loadAllData(profile?.id);
+  }
+
+  async function deleteItem(id: string) {
+    if (!confirm("Delete this item?")) return;
+    await supabase.from("items").delete().eq("id", id);
+    await loadAllData(profile?.id);
+  }
+
+  async function handleAddHamperRule(e: React.FormEvent) {
+    e.preventDefault();
+    if (!hamperForm.parent_item_id || !hamperForm.component_item_id) return;
+    const { error } = await supabase.from("hamper_rules").insert({
+      parent_item_id: hamperForm.parent_item_id,
+      component_item_id: hamperForm.component_item_id,
+      qty_per_hamper: Number(hamperForm.qty_per_hamper) || 1,
+      keep_parent_in_po: hamperForm.keep_parent_in_po,
+    });
+    if (error) alert(error.message);
+    else await loadAllData(profile?.id);
+  }
+
+  async function deleteHamperRule(id: string) {
+    await supabase.from("hamper_rules").delete().eq("id", id);
+    await loadAllData(profile?.id);
+  }
+
+  if (authLoading) {
+    return <div className="p-10 text-center text-slate-500">Loading...</div>;
+  }
+
+  if (!sessionEmail) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4">
+        <form
+          onSubmit={handleLogin}
+          className="w-full max-w-md rounded-2xl bg-white p-8 shadow-sm border border-slate-200"
+        >
+          <h1 className="text-2xl font-bold text-slate-900">Bakery PO Automation</h1>
+          <p className="mt-1 text-sm text-slate-500">Sign in to manage daily distribution & kitchen POs</p>
+          {authError && (
+            <div className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-700">{authError}</div>
+          )}
+          <div className="mt-6 space-y-4">
+            <div>
+              <label className="block text-sm font-medium text-slate-700">Email</label>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-slate-700">Password</label>
+              <input
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+            <button
+              type="submit"
+              className="w-full rounded-lg bg-slate-900 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
+            >
+              Sign In
+            </button>
+          </div>
+        </form>
+      </div>
+    );
+  }
+
+  const navItems: { id: Tab; label: string; icon: React.ReactNode; adminOnly?: boolean }[] = [
+    { id: "dashboard", label: "Dashboard", icon: <LayoutDashboard size={18} /> },
+    { id: "import", label: "Daily Import", icon: <Upload size={18} /> },
+    { id: "export", label: "PO Export", icon: <FileSpreadsheet size={18} /> },
+    { id: "catalog", label: "Master Catalog", icon: <Database size={18} /> },
+    { id: "hampers", label: "Hamper Rules", icon: <GitMerge size={18} /> },
+    { id: "departments", label: "Departments", icon: <Layers size={18} />, adminOnly: true },
+    { id: "history", label: "History & Logs", icon: <History size={18} /> },
+  ];
+
+  const deptById = new Map(departments.map((d) => [d.id, d.name]));
+  const itemById = new Map(items.map((i) => [i.id, i.name]));
+
+  return (
+    <div className="flex min-h-screen">
+      {/* Sidebar */}
+      <aside className="w-64 shrink-0 border-r border-slate-200 bg-white flex flex-col">
+        <div className="p-5 border-b border-slate-200">
+          <h2 className="font-bold text-slate-900">Bakery PO App</h2>
+          <p className="text-xs text-slate-500 truncate mt-1">{sessionEmail}</p>
+          <span className="mt-2 inline-block rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium uppercase text-slate-700">
+            Role: {profile?.role || "planner"}
+          </span>
+        </div>
+        <nav className="flex-1 p-3 space-y-1">
+          {navItems
+            .filter((n) => !n.adminOnly || isAdmin)
+            .map((n) => (
+              <button
+                key={n.id}
+                onClick={() => setTab(n.id)}
+                className={`w-full flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium ${
+                  tab === n.id
+                    ? "bg-slate-900 text-white"
+                    : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                {n.icon}
+                {n.label}
+              </button>
+            ))}
+        </nav>
+        <div className="p-3 border-t border-slate-200">
+          <button
+            onClick={handleLogout}
+            className="w-full flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-red-600 hover:bg-red-50"
+          >
+            <LogOut size={18} /> Logout
+          </button>
+        </div>
+      </aside>
+
+      {/* Main */}
+      <main className="flex-1 p-6 overflow-auto">
+        {statusMsg && (
+          <div className="mb-4 rounded-lg bg-emerald-50 border border-emerald-200 px-4 py-2.5 text-sm text-emerald-800">
+            {statusMsg}
+          </div>
+        )}
+
+        {/* DASHBOARD */}
+        {tab === "dashboard" && (
+          <div className="space-y-6">
+            <h1 className="text-2xl font-bold">Dashboard</h1>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+              <div className="rounded-xl bg-white p-5 border border-slate-200">
+                <p className="text-xs text-slate-500">Excel Row-Sum Total</p>
+                <p className="text-2xl font-bold mt-1">{result?.rawRowSum ?? 0}</p>
+              </div>
+              <div className="rounded-xl bg-white p-5 border border-slate-200">
+                <p className="text-xs text-slate-500">Removed (Dispatch Mapped)</p>
+                <p className="text-2xl font-bold mt-1 text-amber-600">
+                  {result?.dispatchRemovedQty ?? 0}
+                </p>
+              </div>
+              <div className="rounded-xl bg-white p-5 border border-slate-200">
+                <p className="text-xs text-slate-500">Net Kitchen PO Qty</p>
+                <p className="text-2xl font-bold mt-1 text-emerald-600">
+                  {result?.netPoQty ?? 0}
+                </p>
+              </div>
+              <div className="rounded-xl bg-white p-5 border border-slate-200">
+                <p className="text-xs text-slate-500">Reconciliation Status</p>
+                <p className="text-sm font-semibold mt-2">
+                  {!result
+                    ? "Upload a sheet"
+                    : result.isBalanced
+                    ? "✅ Balanced"
+                    : "⚠️ Mismatch"}
+                </p>
+              </div>
+            </div>
+            <div className="rounded-xl bg-white p-5 border border-slate-200">
+              <h3 className="font-semibold mb-3">Quick Counts</h3>
+              <p className="text-sm text-slate-600">
+                Departments: <b>{departments.length}</b> · Master Items: <b>{items.length}</b> ·
+                Dispatch Items: <b>{items.filter((i) => i.is_dispatch).length}</b> · Hamper Rules:{" "}
+                <b>{hamperRules.length}</b>
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* DAILY IMPORT */}
+        {tab === "import" && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <h1 className="text-2xl font-bold">Daily Import & Process</h1>
+              <div className="flex items-center gap-3">
+                <input
+                  type="date"
+                  value={runDate}
+                  onChange={(e) => setRunDate(e.target.value)}
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white"
+                />
+                {isLocked && (
+                  <span className="inline-flex items-center gap-1 rounded-lg bg-red-100 px-3 py-2 text-xs font-semibold text-red-700">
+                    <Lock size={14} /> LOCKED
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {!isViewer && (
+              <div className="rounded-xl border-2 border-dashed border-slate-300 bg-white p-8 text-center">
+                <input
+                  type="file"
+                  accept=".xlsx,.xls"
+                  onChange={handleFileUpload}
+                  className="hidden"
+                  id="excel-upload"
+                />
+                <label
+                  htmlFor="excel-upload"
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white hover:bg-slate-800"
+                >
+                  <Upload size={16} /> Upload Distribution Plan (.xlsx)
+                </label>
+                <p className="mt-2 text-xs text-slate-500">
+                  Last &quot;Total&quot; column is ignored. Store columns are summed per item row.
+                </p>
+              </div>
+            )}
+
+            {unmappedRows.length > 0 && (
+              <div className="flex items-center justify-between rounded-xl bg-amber-50 border border-amber-200 p-4">
+                <div className="flex items-center gap-2 text-amber-800 text-sm font-medium">
+                  <AlertTriangle size={18} /> {unmappedRows.length} new / unmapped item(s) found.
+                </div>
+                <button
+                  onClick={() => setShowUnmappedModal(true)}
+                  className="rounded-lg bg-amber-600 px-4 py-1.5 text-xs font-semibold text-white"
+                >
+                  Review & Map Items
+                </button>
+              </div>
+            )}
+
+            {result && (
+              <>
+                {/* Reconciliation Bar */}
+                <div
+                  className={`rounded-xl border p-4 flex flex-wrap items-center justify-between gap-4 ${
+                    result.isBalanced
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                      : "bg-red-50 border-red-200 text-red-900"
+                  }`}
+                >
+                  <div className="text-sm">
+                    <b>Reconciliation:</b> Row-Sum ({result.rawRowSum}) = Dispatch Removed (
+                    {result.dispatchRemovedQty}) + Hamper Expanded ({result.hamperExpandedQty}) +
+                    Net PO minus Added Hamper ({result.netPoQty - result.hamperAddedQty})
+                  </div>
+                  <button
+                    onClick={handleFinalizeRun}
+                    disabled={!result.isBalanced || unmappedRows.length > 0 || isLocked || isViewer}
+                    className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
+                  >
+                    <CheckCircle2 size={14} /> Finalize & Lock PO
+                  </button>
+                </div>
+
+                {/* Hamper Expansion Log */}
+                {result.hamperLogs.length > 0 && (
+                  <div className="rounded-xl bg-white border border-slate-200 p-4">
+                    <h3 className="font-semibold text-sm mb-2">Hamper Expansion Log</h3>
+                    <ul className="text-xs space-y-1 text-slate-700">
+                      {result.hamperLogs.map((h, i) => (
+                        <li key={i}>
+                          • <b>{h.parentName}</b> ({h.parentQty}) × {h.qtyPerHamper} →{" "}
+                          <span className="text-emerald-700 font-semibold">+{h.addedQty}</span>{" "}
+                          added into <b>{h.componentName}</b>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Dispatch Removed Table */}
+                <div className="rounded-xl bg-white border border-slate-200 p-4">
+                  <h3 className="font-semibold text-sm mb-2">
+                    Removed Dispatch Items ({result.dispatchLines.length} items ·{" "}
+                    {result.dispatchRemovedQty} qty)
+                  </h3>
+                  <div className="max-h-48 overflow-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-slate-50">
+                        <tr>
+                          <th className="p-2">Item</th>
+                          <th className="p-2">Category</th>
+                          <th className="p-2">Removed Qty</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {result.dispatchLines.map((l, i) => (
+                          <tr key={i} className="border-t">
+                            <td className="p-2">{l.itemName}</td>
+                            <td className="p-2">{l.category}</td>
+                            <td className="p-2">{l.sourceQty}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* PO EXPORT */}
+        {tab === "export" && (
+          <div className="space-y-4">
+            <h1 className="text-2xl font-bold">PO Preview & Export</h1>
+            <div className="flex flex-wrap gap-2">
+              {departments.map((d) => (
+                <button
+                  key={d.id}
+                  onClick={() => setActiveExportDept(d.name)}
+                  className={`rounded-lg px-4 py-2 text-sm font-medium border ${
+                    activeExportDept === d.name
+                      ? "bg-slate-900 text-white border-slate-900"
+                      : "bg-white text-slate-700 border-slate-300"
+                  }`}
+                >
+                  {d.name}
+                </button>
+              ))}
+            </div>
+            <div className="rounded-xl bg-white border border-slate-200 p-4">
+              <div className="flex items-center justify-between mb-3">
+                <h3 className="font-semibold">
+                  {activeExportDept} PO ({runDate}) — 0 qty auto-hidden
+                </h3>
+                <button
+                  disabled={!result}
+                  onClick={() =>
+                    result && exportDepartmentExcel(activeExportDept, result.poLines, runDate)
+                  }
+                  className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
+                >
+                  <Download size={14} /> Download {activeExportDept}.xlsx
+                </button>
+              </div>
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50">
+                  <tr>
+                    <th className="p-2">Category</th>
+                    <th className="p-2">Name</th>
+                    <th className="p-2">Quantity</th>
+                    <th className="p-2">Unit</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(result?.poLines || [])
+                    .filter((l) => l.departmentName === activeExportDept && l.finalPoQty > 0)
+                    .map((l, i) => (
+                      <tr key={i} className="border-t">
+                        <td className="p-2">{l.category}</td>
+                        <td className="p-2">{l.itemName}</td>
+                        <td className="p-2 font-semibold">{l.finalPoQty}</td>
+                        <td className="p-2">{l.unit}</td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* MASTER CATALOG */}
+        {tab === "catalog" && (
+          <div className="space-y-4">
+            <h1 className="text-2xl font-bold">Master Item Catalog & Dispatch Mapping</h1>
+            {!isViewer && (
+              <form
+                onSubmit={handleAddItem}
+                className="grid grid-cols-1 md:grid-cols-6 gap-2 rounded-xl bg-white border border-slate-200 p-4"
+              >
+                <input
+                  placeholder="Item Name"
+                  required
+                  value={itemForm.name}
+                  onChange={(e) => setItemForm({ ...itemForm, name: e.target.value })}
+                  className="md:col-span-2 rounded-lg border px-3 py-2 text-sm"
+                />
+                <select
+                  value={itemForm.department_id}
+                  onChange={(e) => setItemForm({ ...itemForm, department_id: e.target.value })}
+                  className="rounded-lg border px-3 py-2 text-sm"
+                >
+                  {departments.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  placeholder="Category"
+                  value={itemForm.category}
+                  onChange={(e) => setItemForm({ ...itemForm, category: e.target.value })}
+                  className="rounded-lg border px-3 py-2 text-sm"
+                />
+                <input
+                  placeholder="Unit"
+                  value={itemForm.unit}
+                  onChange={(e) => setItemForm({ ...itemForm, unit: e.target.value })}
+                  className="rounded-lg border px-3 py-2 text-sm"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center justify-center gap-1 rounded-lg bg-slate-900 px-3 py-2 text-sm font-semibold text-white"
+                >
+                  <Plus size={16} /> Add
+                </button>
+                <label className="md:col-span-6 flex items-center gap-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={itemForm.is_dispatch}
+                    onChange={(e) => setItemForm({ ...itemForm, is_dispatch: e.target.checked })}
+                  />
+                  Mark as Dispatch Item (auto-removed from kitchen PO)
+                </label>
+              </form>
+            )}
+            <div className="rounded-xl bg-white border border-slate-200 overflow-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50">
+                  <tr>
+                    <th className="p-3">Item Name</th>
+                    <th className="p-3">Department</th>
+                    <th className="p-3">Category</th>
+                    <th className="p-3">Unit</th>
+                    <th className="p-3">Dispatch Remove?</th>
+                    <th className="p-3">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((it) => (
+                    <tr key={it.id} className="border-t">
+                      <td className="p-3 font-medium">{it.name}</td>
+                      <td className="p-3">{deptById.get(it.department_id || "") || "-"}</td>
+                      <td className="p-3">{it.category}</td>
+                      <td className="p-3">{it.unit}</td>
+                      <td className="p-3">
+                        <button
+                          disabled={isViewer}
+                          onClick={() => toggleDispatchItem(it)}
+                          className={`rounded px-2 py-0.5 text-xs font-semibold ${
+                            it.is_dispatch
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-slate-100 text-slate-600"
+                          }`}
+                        >
+                          {it.is_dispatch ? "Yes (Remove)" : "No"}
+                        </button>
+                      </td>
+                      <td className="p-3">
+                        {isAdmin && (
+                          <button
+                            onClick={() => deleteItem(it.id)}
+                            className="text-red-500 hover:text-red-700"
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* HAMPER RULES */}
+        {tab === "hampers" && (
+          <div className="space-y-4">
+            <h1 className="text-2xl font-bold">Hamper / Combo Expansion Rules</h1>
+            <p className="text-sm text-slate-600">
+              Map a Hamper (parent item) to its inside component item(s). Qty from the hamper is
+              automatically added into the component item&apos;s PO qty.
+            </p>
+            {!isViewer && (
+              <form
+                onSubmit={handleAddHamperRule}
+                className="grid grid-cols-1 md:grid-cols-5 gap-2 rounded-xl bg-white border border-slate-200 p-4"
+              >
+                <select
+                  required
+                  value={hamperForm.parent_item_id}
+                  onChange={(e) => setHamperForm({ ...hamperForm, parent_item_id: e.target.value })}
+                  className="rounded-lg border px-3 py-2 text-sm"
+                >
+                  <option value="">Select Hamper / Parent</option>
+                  {items.map((i) => (
+                    <option key={i.id} value={i.id}>
+                      {i.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  required
+                  value={hamperForm.component_item_id}
+                  onChange={(e) =>
+                    setHamperForm({ ...hamperForm, component_item_id: e.target.value })
+                  }
+                  className="rounded-lg border px-3 py-2 text-sm"
+                >
+                  <option value="">Select Inside Component</option>
+                  {items.map((i) => (
+                    <option key={i.id} value={i.id}>
+                      {i.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  step="any"
+                  min="0.01"
+                  value={hamperForm.qty_per_hamper}
+                  onChange={(e) => setHamperForm({ ...hamperForm, qty_per_hamper: e.target.value })}
+                  className="rounded-lg border px-3 py-2 text-sm"
+                  placeholder="Qty per hamper"
+                />
+                <label className="flex items-center gap-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={hamperForm.keep_parent_in_po}
+                    onChange={(e) =>
+                      setHamperForm({ ...hamperForm, keep_parent_in_po: e.target.checked })
+                    }
+                  />
+                  Keep hamper in PO
+                </label>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-slate-900 px-3 py-2 text-sm font-semibold text-white"
+                >
+                  Add Rule
+                </button>
+              </form>
+            )}
+            <div className="rounded-xl bg-white border border-slate-200 overflow-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50">
+                  <tr>
+                    <th className="p-3">Hamper (Parent)</th>
+                    <th className="p-3">Inside Item (Component)</th>
+                    <th className="p-3">Qty / Hamper</th>
+                    <th className="p-3">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {hamperRules.map((r) => (
+                    <tr key={r.id} className="border-t">
+                      <td className="p-3">{itemById.get(r.parent_item_id) || "-"}</td>
+                      <td className="p-3">{itemById.get(r.component_item_id) || "-"}</td>
+                      <td className="p-3">{r.qty_per_hamper}</td>
+                      <td className="p-3">
+                        <button
+                          onClick={() => deleteHamperRule(r.id)}
+                          className="text-red-500 hover:text-red-700"
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* DEPARTMENTS */}
+        {tab === "departments" && isAdmin && (
+          <div className="space-y-4">
+            <h1 className="text-2xl font-bold">Department Manager</h1>
+            <form onSubmit={handleAddDepartment} className="flex gap-2 max-w-md">
+              <input
+                value={newDeptName}
+                onChange={(e) => setNewDeptName(e.target.value)}
+                placeholder="New Department Name (e.g. Bread)"
+                className="flex-1 rounded-lg border px-3 py-2 text-sm bg-white"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white"
+              >
+                Add
+              </button>
+            </form>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {departments.map((d) => (
+                <div key={d.id} className="rounded-xl bg-white border border-slate-200 p-4 font-medium">
+                  {d.name}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* HISTORY & LOGS */}
+        {tab === "history" && (
+          <div className="space-y-6">
+            <h1 className="text-2xl font-bold">History & Audit Logs</h1>
+            <div className="rounded-xl bg-white border border-slate-200 overflow-auto">
+              <table className="w-full text-sm text-left">
+                <thead className="bg-slate-50">
+                  <tr>
+                    <th className="p-3">Date</th>
+                    <th className="p-3">Status</th>
+                    <th className="p-3">Row Sum</th>
+                    <th className="p-3">Dispatch Removed</th>
+                    <th className="p-3">Net PO</th>
+                    <th className="p-3">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {runs.map((r) => (
+                    <tr key={r.id} className="border-t">
+                      <td className="p-3 font-medium">{r.run_date}</td>
+                      <td className="p-3 uppercase text-xs font-semibold">{r.status}</td>
+                      <td className="p-3">{r.raw_row_sum}</td>
+                      <td className="p-3">{r.dispatch_removed_qty}</td>
+                      <td className="p-3">{r.net_po_qty}</td>
+                      <td className="p-3">
+                        {isAdmin && r.status === "finalized" && (
+                          <button
+                            onClick={() => handleUnlockRun(r)}
+                            className="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-1 text-xs font-semibold text-amber-800"
+                          >
+                            <Unlock size={12} /> Unlock
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="rounded-xl bg-white border border-slate-200 p-4">
+              <h3 className="font-semibold text-sm mb-2">Recent Audit Trail</h3>
+              <ul className="text-xs space-y-1 text-slate-600">
+                {logs.map((l) => (
+                  <li key={l.id}>
+                    <b>{l.action}</b> · {l.actor_email} · {l.details}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* UNMAPPED ITEM POPUP MODAL */}
+      {showUnmappedModal && unmappedRows.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="w-full max-w-3xl max-h-[85vh] overflow-auto rounded-2xl bg-white p-6 shadow-xl">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-lg font-bold">New / Unmapped Items ({unmappedRows.length})</h2>
+              <button
+                onClick={() => setShowUnmappedModal(false)}
+                className="text-sm text-slate-500 hover:text-slate-800"
+              >
+                Close
+              </button>
+            </div>
+            <div className="space-y-4">
+              {unmappedRows.map((row) => {
+                const fuzzy = findFuzzyMatches(row.itemName, items, 2);
+                return (
+                  <UnmappedRowCard
+                    key={row.itemName}
+                    rawRow={row}
+                    departments={departments}
+                    fuzzy={fuzzy}
+                    onSave={(draft) => saveUnmappedItem(row.itemName, draft)}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UnmappedRowCard({
+  rawRow,
+  departments,
+  fuzzy,
+  onSave,
+}: {
+  rawRow: RawParsedRow;
+  departments: Department[];
+  fuzzy: { item: MasterItem; score: number }[];
+  onSave: (draft: TempMapping) => void;
+}) {
+  const [departmentName, setDepartmentName] = useState(departments[0]?.name || "Bakery");
+  const [category, setCategory] = useState("Other");
+  const [unit, setUnit] = useState("Piece");
+  const [isDispatch, setIsDispatch] = useState(false);
+  const [savePermanent, setSavePermanent] = useState(true);
+
+  return (
+    <div className="rounded-xl border border-slate-200 p-4 bg-slate-50 space-y-3">
+      <div className="flex justify-between items-center">
+        <div>
+          <p className="font-semibold text-sm">{rawRow.itemName}</p>
+          <p className="text-xs text-slate-500">Excel Row-Sum Qty: {rawRow.qty}</p>
+        </div>
+      </div>
+
+      {fuzzy.length > 0 && (
+        <div className="text-xs bg-blue-50 border border-blue-200 rounded-lg p-2">
+          <span className="font-medium text-blue-800">Fuzzy match suggestion: </span>
+          {fuzzy.map((f) => (
+            <button
+              key={f.item.id}
+              onClick={() =>
+                onSave({
+                  itemName: rawRow.itemName,
+                  departmentName,
+                  category: f.item.category,
+                  unit: f.item.unit,
+                  isDispatch: f.item.is_dispatch,
+                  savePermanent: false,
+                  mappedToExistingName: f.item.name,
+                })
+              }
+              className="ml-2 underline font-semibold text-blue-700"
+            >
+              Use &quot;{f.item.name}&quot; ({Math.round(f.score * 100)}%)
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+        <select
+          value={departmentName}
+          onChange={(e) => setDepartmentName(e.target.value)}
+          className="rounded border px-2 py-1.5 text-xs bg-white"
+        >
+          {departments.map((d) => (
+            <option key={d.id} value={d.name}>
+              {d.name}
+            </option>
+          ))}
+        </select>
+        <input
+          value={category}
+          onChange={(e) => setCategory(e.target.value)}
+          placeholder="Category"
+          className="rounded border px-2 py-1.5 text-xs bg-white"
+        />
+        <input
+          value={unit}
+          onChange={(e) => setUnit(e.target.value)}
+          placeholder="Unit"
+          className="rounded border px-2 py-1.5 text-xs bg-white"
+        />
+        <label className="flex items-center gap-1 text-xs">
+          <input
+            type="checkbox"
+            checked={isDispatch}
+            onChange={(e) => setIsDispatch(e.target.checked)}
+          />
+          Dispatch item?
+        </label>
+      </div>
+
+      <div className="flex items-center justify-between">
+        <label className="flex items-center gap-2 text-xs">
+          <input
+            type="checkbox"
+            checked={savePermanent}
+            onChange={(e) => setSavePermanent(e.target.checked)}
+          />
+          Add to Permanent Item List (uncheck for Only Today)
+        </label>
+        <button
+          onClick={() =>
+            onSave({
+              itemName: rawRow.itemName,
+              departmentName,
+              category,
+              unit,
+              isDispatch,
+              savePermanent,
+            })
+          }
+          className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
+        >
+          Save Mapping
+        </button>
+      </div>
+    </div>
+  );
+}

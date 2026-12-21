@@ -1,0 +1,340 @@
+import * as XLSX from "xlsx";
+import {
+  Department,
+  HamperLogEntry,
+  HamperRule,
+  MasterItem,
+  ProcessedLine,
+  ProcessingResult,
+  RawParsedRow,
+  TempMapping,
+} from "./types";
+
+const IGNORED_NAMES = new Set([
+  "",
+  "store name",
+  "item name",
+  "total",
+  "grand total",
+  "sub total",
+  "subtotal",
+  "cakes",
+  "desserts",
+  "cheesecakes",
+  "croissant",
+  "crossiant",
+  "gooey cookies",
+  "hamper items",
+  "other",
+  "brownies",
+  "tea cake",
+  "pastry",
+  "jar",
+  "chocolate",
+]);
+
+export function normalizeName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, "").trim();
+}
+
+function getBigrams(str: string): string[] {
+  const s = normalizeName(str);
+  if (s.length < 2) return [s];
+  const bigrams: string[] = [];
+  for (let i = 0; i < s.length - 1; i++) {
+    bigrams.push(s.slice(i, i + 2));
+  }
+  return bigrams;
+}
+
+export function similarityScore(a: string, b: string): number {
+  const ba = getBigrams(a);
+  const bb = getBigrams(b);
+  if (!ba.length || !bb.length) return 0;
+  const counts = new Map<string, number>();
+  for (const bg of ba) counts.set(bg, (counts.get(bg) || 0) + 1);
+  let matches = 0;
+  for (const bg of bb) {
+    const c = counts.get(bg) || 0;
+    if (c > 0) {
+      matches++;
+      counts.set(bg, c - 1);
+    }
+  }
+  return (2 * matches) / (ba.length + bb.length);
+}
+
+export function findFuzzyMatches(itemName: string, masterItems: MasterItem[], limit = 3) {
+  return masterItems
+    .map((item) => ({ item, score: similarityScore(itemName, item.name) }))
+    .filter((x) => x.score >= 0.45)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+}
+
+/**
+ * Parses Distribution Plan Excel:
+ * - Only extracts Item Name (col 1 if col 0 is numeric/blank/pricing, else col 0)
+ * - Sums all numeric store columns on that row
+ * - ALWAYS IGNORES the last column ("Total" column)
+ * - Does NOT store store-wise drilldown
+ */
+export async function parseDistributionExcel(file: File): Promise<RawParsedRow[]> {
+  const buffer = await file.arrayBuffer();
+  const wb = XLSX.read(buffer, { type: "array" });
+  const sheetName =
+    wb.SheetNames.find((s) => s.toLowerCase().includes("distribution")) ||
+    wb.SheetNames[0];
+  const ws = wb.Sheets[sheetName];
+  const rows: unknown[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
+
+  if (!rows.length) return [];
+
+  // Find the last non-empty column index in the top header rows to exclude the final "Total" column
+  let maxCol = 0;
+  for (let i = 0; i < Math.min(5, rows.length); i++) {
+    const r = rows[i] || [];
+    for (let c = r.length - 1; c >= 0; c--) {
+      if (String(r[c] ?? "").trim() !== "") {
+        if (c > maxCol) maxCol = c;
+        break;
+      }
+    }
+  }
+
+  // Detect if column 1 is item name (like distribution-sheet-v3 where col 0 is Pricing)
+  let nameCol = 1;
+  const headerText0 = String(rows[0]?.[0] ?? "").toLowerCase();
+  const headerText1 = String(rows[0]?.[1] ?? "").toLowerCase();
+  if (headerText0.includes("item") || (headerText0.includes("name") && !headerText1)) {
+    nameCol = 0;
+  }
+
+  const aggregated = new Map<string, { displayName: string; qty: number }>();
+
+  for (const row of rows) {
+    if (!row || row.length === 0) continue;
+    const rawName = String(row[nameCol] ?? "").trim();
+    const low = rawName.toLowerCase();
+    if (!rawName || IGNORED_NAMES.has(low)) continue;
+    // Skip date header rows like "22-Dec-2026 · Tuesday"
+    if (/\d{1,2}-[a-z]{3}-\d{4}/i.test(rawName)) continue;
+
+    // Sum store columns STRICTLY excluding the last column (maxCol = Total column)
+    let rowSum = 0;
+    const startCol = nameCol + 1;
+    const endCol = maxCol; // exclusive: stops BEFORE the final Total column
+    for (let c = startCol; c < endCol; c++) {
+      const val = row[c];
+      if (typeof val === "number" && Number.isFinite(val)) {
+        rowSum += val;
+      } else if (typeof val === "string") {
+        const cleaned = val.replace(/,/g, "").trim();
+        if (cleaned !== "" && cleaned !== "-") {
+          const num = Number(cleaned);
+          if (Number.isFinite(num)) rowSum += num;
+        }
+      }
+    }
+
+    if (rowSum <= 0) continue;
+
+    const key = normalizeName(rawName);
+    const existing = aggregated.get(key);
+    if (existing) {
+      existing.qty += rowSum;
+    } else {
+      aggregated.set(key, { displayName: rawName, qty: rowSum });
+    }
+  }
+
+  return Array.from(aggregated.values()).map((v) => ({
+    itemName: v.displayName,
+    qty: v.qty,
+  }));
+}
+
+/**
+ * Processes parsed rows against:
+ * 1. Master Catalog + Temporary mappings
+ * 2. Dispatch removal (by mapped is_dispatch flag)
+ * 3. Hamper / Combo Expansion (adds parentQty * qty_per_hamper to component item)
+ * 4. Reconciliation verification
+ */
+export function processDistributionRows(
+  rawRows: RawParsedRow[],
+  masterItems: MasterItem[],
+  departments: Department[],
+  hamperRules: HamperRule[],
+  tempMappings: Record<string, TempMapping>
+): ProcessingResult {
+  const deptById = new Map(departments.map((d) => [d.id, d.name]));
+  const itemByNorm = new Map<string, MasterItem>();
+  const itemById = new Map<string, MasterItem>();
+  for (const item of masterItems) {
+    itemByNorm.set(normalizeName(item.name), item);
+    itemById.set(item.id, item);
+  }
+
+  const rulesByParentId = new Map<string, HamperRule[]>();
+  for (const r of hamperRules) {
+    const arr = rulesByParentId.get(r.parent_item_id) || [];
+    arr.push(r);
+    rulesByParentId.set(r.parent_item_id, arr);
+  }
+
+  const rawRowSum = rawRows.reduce((s, r) => s + r.qty, 0);
+  const dispatchLines: ProcessedLine[] = [];
+  const hamperExpandedLines: ProcessedLine[] = [];
+  const hamperLogs: HamperLogEntry[] = [];
+
+  const poMap = new Map<string, ProcessedLine>();
+
+  const ensurePoEntry = (
+    itemName: string,
+    departmentName: string,
+    category: string,
+    unit: string
+  ) => {
+    const key = normalizeName(itemName);
+    let entry = poMap.get(key);
+    if (!entry) {
+      entry = {
+        itemName,
+        departmentName,
+        category,
+        unit,
+        sourceQty: 0,
+        addedHamperQty: 0,
+        finalPoQty: 0,
+        lineType: "po",
+      };
+      poMap.set(key, entry);
+    }
+    return entry;
+  };
+
+  for (const raw of rawRows) {
+    const temp = tempMappings[raw.itemName];
+    const resolvedMaster = temp?.mappedToExistingName
+      ? itemByNorm.get(normalizeName(temp.mappedToExistingName))
+      : itemByNorm.get(normalizeName(raw.itemName));
+
+    const itemName = resolvedMaster?.name || raw.itemName;
+    const departmentName = resolvedMaster
+      ? deptById.get(resolvedMaster.department_id || "") || "Unassigned"
+      : temp?.departmentName || "Unassigned";
+    const category = resolvedMaster?.category || temp?.category || "Other";
+    const unit = resolvedMaster?.unit || temp?.unit || "Piece";
+    const isDispatch = resolvedMaster ? resolvedMaster.is_dispatch : Boolean(temp?.isDispatch);
+
+    // Rule: Dispatch items removed from PO
+    if (isDispatch) {
+      dispatchLines.push({
+        itemName,
+        departmentName,
+        category,
+        unit,
+        sourceQty: raw.qty,
+        addedHamperQty: 0,
+        finalPoQty: 0,
+        lineType: "dispatch_removed",
+      });
+      continue;
+    }
+
+    // Rule: Hamper / Combo expansion
+    const rules = resolvedMaster ? rulesByParentId.get(resolvedMaster.id) || [] : [];
+    if (rules.length > 0) {
+      const keepParent = rules.some((r) => r.keep_parent_in_po);
+      for (const rule of rules) {
+        const comp = itemById.get(rule.component_item_id);
+        if (!comp) continue;
+        const addedQty = raw.qty * Number(rule.qty_per_hamper);
+        const compDept = deptById.get(comp.department_id || "") || "Unassigned";
+        const compEntry = ensurePoEntry(comp.name, compDept, comp.category, comp.unit);
+        compEntry.addedHamperQty += addedQty;
+        compEntry.finalPoQty += addedQty;
+
+        hamperLogs.push({
+          parentName: itemName,
+          parentQty: raw.qty,
+          componentName: comp.name,
+          qtyPerHamper: Number(rule.qty_per_hamper),
+          addedQty,
+        });
+      }
+
+      if (keepParent) {
+        const parentEntry = ensurePoEntry(itemName, departmentName, category, unit);
+        parentEntry.sourceQty += raw.qty;
+        parentEntry.finalPoQty += raw.qty;
+      } else {
+        hamperExpandedLines.push({
+          itemName,
+          departmentName,
+          category,
+          unit,
+          sourceQty: raw.qty,
+          addedHamperQty: 0,
+          finalPoQty: 0,
+          lineType: "hamper_expanded",
+        });
+      }
+      continue;
+    }
+
+    // Standard PO item
+    const entry = ensurePoEntry(itemName, departmentName, category, unit);
+    entry.sourceQty += raw.qty;
+    entry.finalPoQty += raw.qty;
+  }
+
+  const poLines = Array.from(poMap.values())
+    .filter((l) => l.finalPoQty > 0)
+    .sort((a, b) => a.category.localeCompare(b.category) || a.itemName.localeCompare(b.itemName));
+
+  const dispatchRemovedQty = dispatchLines.reduce((s, l) => s + l.sourceQty, 0);
+  const hamperExpandedQty = hamperExpandedLines.reduce((s, l) => s + l.sourceQty, 0);
+  const hamperAddedQty = poLines.reduce((s, l) => s + l.addedHamperQty, 0);
+  const netPoQty = poLines.reduce((s, l) => s + l.finalPoQty, 0);
+
+  // Reconciliation: Excel Row-Sum Total = Dispatch Removed + Expanded Hamper Rows + (Net PO Qty - Added Hamper Qty)
+  const expectedTotal = dispatchRemovedQty + hamperExpandedQty + (netPoQty - hamperAddedQty);
+  const isBalanced = Math.abs(rawRowSum - expectedTotal) < 0.001;
+
+  return {
+    rawRowSum,
+    dispatchRemovedQty,
+    hamperExpandedQty,
+    hamperAddedQty,
+    netPoQty,
+    isBalanced,
+    poLines,
+    dispatchLines,
+    hamperExpandedLines,
+    hamperLogs,
+  };
+}
+
+/**
+ * Exports a single department PO matching Bakery.xlsx format:
+ * Columns: Category | Name | Quantity | Unit
+ * Automatically excludes Quantity = 0 rows.
+ */
+export function exportDepartmentExcel(departmentName: string, lines: ProcessedLine[], runDate: string) {
+  const rows = lines
+    .filter((l) => l.departmentName === departmentName && l.finalPoQty > 0)
+    .sort((a, b) => a.category.localeCompare(b.category) || a.itemName.localeCompare(b.itemName))
+    .map((l) => ({
+      Category: l.category,
+      Name: l.itemName,
+      Quantity: l.finalPoQty,
+      Unit: l.unit,
+    }));
+
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Sheet1");
+  XLSX.writeFile(wb, `${departmentName}_PO_${runDate}.xlsx`);
+}
