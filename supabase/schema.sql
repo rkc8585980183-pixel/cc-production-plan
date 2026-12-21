@@ -20,7 +20,7 @@ create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   email text not null,
   full_name text,
-  role text not null default 'planner' check (role in ('admin', 'planner', 'viewer')),
+  role text not null default 'planner' check (role in ('super_admin', 'admin', 'planner', 'viewer')),
   department_id uuid references public.departments(id) on delete set null,
   created_at timestamptz default now()
 );

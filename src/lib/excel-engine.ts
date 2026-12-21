@@ -338,3 +338,157 @@ export function exportDepartmentExcel(departmentName: string, lines: ProcessedLi
   XLSX.utils.book_append_sheet(wb, ws, "Sheet1");
   XLSX.writeFile(wb, `${departmentName}_PO_${runDate}.xlsx`);
 }
+
+// ==================== BULK TEMPLATE & IMPORT HELPERS ====================
+
+function parseBoolFlag(val: unknown): boolean {
+  const s = String(val ?? "").trim().toLowerCase();
+  return s === "yes" || s === "true" || s === "1" || s === "y";
+}
+
+/**
+ * 1. Departments Bulk Template & Parser
+ */
+export function downloadDepartmentsTemplate() {
+  const rows = [
+    { Name: "Bakery" },
+    { Name: "Classic" },
+    { Name: "Dessert" },
+    { Name: "Bread" },
+  ];
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Departments");
+  XLSX.writeFile(wb, "Departments_Bulk_Template.xlsx");
+}
+
+export async function parseDepartmentsExcel(file: File): Promise<string[]> {
+  const buffer = await file.arrayBuffer();
+  const wb = XLSX.read(buffer, { type: "array" });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const rows: Record<string, unknown>[] = XLSX.utils.sheet_to_json(ws, { defval: "" });
+  const names = new Set<string>();
+  for (const r of rows) {
+    const val = String(r.Name ?? r.name ?? r.Department ?? r.department ?? "").trim();
+    if (val) names.add(val);
+  }
+  return Array.from(names);
+}
+
+/**
+ * 2. Master Item Catalog Bulk Template & Parser
+ */
+export function downloadItemsTemplate() {
+  const rows = [
+    {
+      "Item Name": "Chocolate Truffle Eggless Cake (500 Gms)",
+      Department: "Classic",
+      Category: "Cakes",
+      Unit: "Piece",
+      "Is Dispatch": "No",
+    },
+    {
+      "Item Name": "Base Brownie",
+      Department: "Bakery",
+      Category: "Brownies",
+      Unit: "Piece",
+      "Is Dispatch": "No",
+    },
+    {
+      "Item Name": "Gift Hamper Box (Example Dispatch)",
+      Department: "Bakery",
+      Category: "Hamper Items",
+      Unit: "Piece",
+      "Is Dispatch": "Yes",
+    },
+  ];
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "Items");
+  XLSX.writeFile(wb, "Master_Items_Bulk_Template.xlsx");
+}
+
+export interface BulkItemRow {
+  name: string;
+  departmentName: string;
+  category: string;
+  unit: string;
+  isDispatch: boolean;
+}
+
+export async function parseItemsExcel(file: File): Promise<BulkItemRow[]> {
+  const buffer = await file.arrayBuffer();
+  const wb = XLSX.read(buffer, { type: "array" });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const rows: Record<string, unknown>[] = XLSX.utils.sheet_to_json(ws, { defval: "" });
+  const result: BulkItemRow[] = [];
+  for (const r of rows) {
+    const name = String(r["Item Name"] ?? r["Name"] ?? r["item_name"] ?? r["name"] ?? "").trim();
+    if (!name) continue;
+    const departmentName = String(
+      r["Department"] ?? r["Sub Category"] ?? r["department"] ?? "Bakery"
+    ).trim();
+    const category = String(r["Category"] ?? r["category"] ?? "Other").trim() || "Other";
+    const unit = String(r["Unit"] ?? r["unit"] ?? "Piece").trim() || "Piece";
+    const isDispatch = parseBoolFlag(
+      r["Is Dispatch"] ?? r["Dispatch"] ?? r["is_dispatch"] ?? r["dispatch"] ?? "No"
+    );
+    result.push({ name, departmentName, category, unit, isDispatch });
+  }
+  return result;
+}
+
+/**
+ * 3. Hamper / Combo Rules Bulk Template & Parser
+ */
+export function downloadHamperRulesTemplate() {
+  const rows = [
+    {
+      "Hamper Item": "Gift Hamper A",
+      "Component Item": "Base Brownie",
+      "Qty Per Hamper": 1,
+      "Keep Parent In PO": "No",
+    },
+    {
+      "Hamper Item": "Gift Hamper A",
+      "Component Item": "Butter Croissant",
+      "Qty Per Hamper": 2,
+      "Keep Parent In PO": "No",
+    },
+  ];
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "HamperRules");
+  XLSX.writeFile(wb, "Hamper_Rules_Bulk_Template.xlsx");
+}
+
+export interface BulkHamperRuleRow {
+  parentName: string;
+  componentName: string;
+  qtyPerHamper: number;
+  keepParentInPo: boolean;
+}
+
+export async function parseHamperRulesExcel(file: File): Promise<BulkHamperRuleRow[]> {
+  const buffer = await file.arrayBuffer();
+  const wb = XLSX.read(buffer, { type: "array" });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const rows: Record<string, unknown>[] = XLSX.utils.sheet_to_json(ws, { defval: "" });
+  const result: BulkHamperRuleRow[] = [];
+  for (const r of rows) {
+    const parentName = String(
+      r["Hamper Item"] ?? r["Parent Item"] ?? r["parent_item"] ?? ""
+    ).trim();
+    const componentName = String(
+      r["Component Item"] ?? r["Inside Item"] ?? r["component_item"] ?? ""
+    ).trim();
+    if (!parentName || !componentName) continue;
+    const qtyRaw = Number(r["Qty Per Hamper"] ?? r["Qty"] ?? r["qty_per_hamper"] ?? 1);
+    const qtyPerHamper = Number.isFinite(qtyRaw) && qtyRaw > 0 ? qtyRaw : 1;
+    const keepParentInPo = parseBoolFlag(
+      r["Keep Parent In PO"] ?? r["keep_parent_in_po"] ?? "No"
+    );
+    result.push({ parentName, componentName, qtyPerHamper, keepParentInPo });
+  }
+  return result;
+}

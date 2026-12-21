@@ -31,10 +31,16 @@ import {
   TempMapping,
 } from "@/lib/types";
 import {
+  downloadDepartmentsTemplate,
+  downloadHamperRulesTemplate,
+  downloadItemsTemplate,
   exportDepartmentExcel,
   findFuzzyMatches,
   normalizeName,
+  parseDepartmentsExcel,
   parseDistributionExcel,
+  parseHamperRulesExcel,
+  parseItemsExcel,
   processDistributionRows,
 } from "@/lib/excel-engine";
 
@@ -80,7 +86,7 @@ export default function AppPage() {
 
   const [activeExportDept, setActiveExportDept] = useState<string>("Bakery");
 
-  const isAdmin = profile?.role === "admin";
+  const isAdmin = profile?.role === "admin" || profile?.role === "super_admin";
   const isViewer = profile?.role === "viewer";
 
   useEffect(() => {
@@ -335,6 +341,128 @@ export default function AppPage() {
   async function deleteHamperRule(id: string) {
     await supabase.from("hamper_rules").delete().eq("id", id);
     await loadAllData(profile?.id);
+  }
+
+  async function handleBulkDepartmentsImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const names = await parseDepartmentsExcel(file);
+    if (!names.length) {
+      alert("No valid department names found in Excel.");
+      e.target.value = "";
+      return;
+    }
+    const payload = names.map((name) => ({ name }));
+    const { error } = await supabase.from("departments").upsert(payload, { onConflict: "name" });
+    if (error) alert("Bulk department import failed: " + error.message);
+    else setStatusMsg(`Bulk imported ${names.length} department(s).`);
+    await loadAllData(profile?.id);
+    e.target.value = "";
+  }
+
+  async function handleBulkItemsImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const rows = await parseItemsExcel(file);
+    if (!rows.length) {
+      alert("No valid items found in Excel.");
+      e.target.value = "";
+      return;
+    }
+
+    // Ensure all departments exist first
+    const deptMap = new Map(departments.map((d) => [normalizeName(d.name), d.id]));
+    const missingDepts = Array.from(
+      new Set(
+        rows
+          .map((r) => r.departmentName)
+          .filter((name) => name && !deptMap.has(normalizeName(name)))
+      )
+    );
+    if (missingDepts.length > 0) {
+      const { data: createdDepts, error: dErr } = await supabase
+        .from("departments")
+        .upsert(
+          missingDepts.map((name) => ({ name })),
+          { onConflict: "name" }
+        )
+        .select();
+      if (dErr) {
+        alert("Failed creating departments: " + dErr.message);
+        e.target.value = "";
+        return;
+      }
+      if (createdDepts) {
+        for (const d of createdDepts) deptMap.set(normalizeName(d.name), d.id);
+      }
+    }
+
+    const payload = rows.map((r) => ({
+      name: r.name,
+      department_id: deptMap.get(normalizeName(r.departmentName)) || null,
+      category: r.category,
+      unit: r.unit,
+      is_dispatch: r.isDispatch,
+    }));
+
+    const { error } = await supabase.from("items").upsert(payload, { onConflict: "name" });
+    if (error) alert("Bulk item import failed: " + error.message);
+    else setStatusMsg(`Bulk imported / updated ${payload.length} master item(s).`);
+    await loadAllData(profile?.id);
+    e.target.value = "";
+  }
+
+  async function handleBulkHamperRulesImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const rows = await parseHamperRulesExcel(file);
+    if (!rows.length) {
+      alert("No valid hamper rules found in Excel.");
+      e.target.value = "";
+      return;
+    }
+
+    const itemMap = new Map(items.map((i) => [normalizeName(i.name), i.id]));
+    const payload: {
+      parent_item_id: string;
+      component_item_id: string;
+      qty_per_hamper: number;
+      keep_parent_in_po: boolean;
+    }[] = [];
+    const skipped: string[] = [];
+
+    for (const r of rows) {
+      const parentId = itemMap.get(normalizeName(r.parentName));
+      const compId = itemMap.get(normalizeName(r.componentName));
+      if (!parentId || !compId) {
+        skipped.push(`${r.parentName} -> ${r.componentName}`);
+        continue;
+      }
+      payload.push({
+        parent_item_id: parentId,
+        component_item_id: compId,
+        qty_per_hamper: r.qtyPerHamper,
+        keep_parent_in_po: r.keepParentInPo,
+      });
+    }
+
+    if (payload.length > 0) {
+      const { error } = await supabase
+        .from("hamper_rules")
+        .upsert(payload, { onConflict: "parent_item_id,component_item_id" });
+      if (error) {
+        alert("Bulk hamper import failed: " + error.message);
+        e.target.value = "";
+        return;
+      }
+    }
+
+    setStatusMsg(
+      `Bulk imported ${payload.length} hamper rule(s).` +
+        (skipped.length ? ` Skipped ${skipped.length} (item not found in Master Catalog).` : "")
+    );
+    await loadAllData(profile?.id);
+    e.target.value = "";
   }
 
   if (authLoading) {
@@ -679,7 +807,33 @@ export default function AppPage() {
         {/* MASTER CATALOG */}
         {tab === "catalog" && (
           <div className="space-y-4">
-            <h1 className="text-2xl font-bold">Master Item Catalog & Dispatch Mapping</h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h1 className="text-2xl font-bold">Master Item Catalog & Dispatch Mapping</h1>
+              {!isViewer && (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={downloadItemsTemplate}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <Download size={14} /> Download Template
+                  </button>
+                  <input
+                    type="file"
+                    accept=".xlsx,.xls"
+                    id="bulk-items-upload"
+                    onChange={handleBulkItemsImport}
+                    className="hidden"
+                  />
+                  <label
+                    htmlFor="bulk-items-upload"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                  >
+                    <Upload size={14} /> Bulk Import Excel
+                  </label>
+                </div>
+              )}
+            </div>
             {!isViewer && (
               <form
                 onSubmit={handleAddItem}
@@ -784,7 +938,33 @@ export default function AppPage() {
         {/* HAMPER RULES */}
         {tab === "hampers" && (
           <div className="space-y-4">
-            <h1 className="text-2xl font-bold">Hamper / Combo Expansion Rules</h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h1 className="text-2xl font-bold">Hamper / Combo Expansion Rules</h1>
+              {!isViewer && (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={downloadHamperRulesTemplate}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <Download size={14} /> Download Template
+                  </button>
+                  <input
+                    type="file"
+                    accept=".xlsx,.xls"
+                    id="bulk-hampers-upload"
+                    onChange={handleBulkHamperRulesImport}
+                    className="hidden"
+                  />
+                  <label
+                    htmlFor="bulk-hampers-upload"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                  >
+                    <Upload size={14} /> Bulk Import Excel
+                  </label>
+                </div>
+              )}
+            </div>
             <p className="text-sm text-slate-600">
               Map a Hamper (parent item) to its inside component item(s). Qty from the hamper is
               automatically added into the component item&apos;s PO qty.
@@ -884,7 +1064,31 @@ export default function AppPage() {
         {/* DEPARTMENTS */}
         {tab === "departments" && isAdmin && (
           <div className="space-y-4">
-            <h1 className="text-2xl font-bold">Department Manager</h1>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h1 className="text-2xl font-bold">Department Manager</h1>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={downloadDepartmentsTemplate}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  <Download size={14} /> Download Template
+                </button>
+                <input
+                  type="file"
+                  accept=".xlsx,.xls"
+                  id="bulk-depts-upload"
+                  onChange={handleBulkDepartmentsImport}
+                  className="hidden"
+                />
+                <label
+                  htmlFor="bulk-depts-upload"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                >
+                  <Upload size={14} /> Bulk Import Excel
+                </label>
+              </div>
+            </div>
             <form onSubmit={handleAddDepartment} className="flex gap-2 max-w-md">
               <input
                 value={newDeptName}
