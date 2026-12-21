@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Database,
@@ -20,6 +20,9 @@ import {
   Upload,
   Users,
   AlertTriangle,
+  Radio,
+  Activity,
+  Eye,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import {
@@ -30,6 +33,7 @@ import {
   Department,
   HamperRule,
   MasterItem,
+  PoSnapshot,
   ProcessingResult,
   Profile,
   RawParsedRow,
@@ -53,7 +57,37 @@ import {
 
 const STORAGE_KEY_PREFIX = "bakery_po_draft_";
 const EXPORT_PREFS_KEY = "bakery_po_export_selected_depts_v1";
+const SNAPSHOT_LOCAL_KEY = "bakery_po_24h_snapshots_v1";
 const DEFAULT_EXPORT_NAMES = new Set(["classic", "bakery", "dessert"]);
+
+interface LiveUserPresence {
+  email: string;
+  role: string;
+  tab: AppTab;
+  lastAction: string;
+  updatedAt: string;
+  rawRowSum?: number;
+  dispatchQty?: number;
+  netPoQty?: number;
+  isBalanced?: boolean;
+}
+
+interface LiveActivityEvent {
+  id: string;
+  actor: string;
+  role: string;
+  action: string;
+  details: string;
+  time: string;
+}
+
+function formatTimeLeft(expiresAt: string) {
+  const diffMs = new Date(expiresAt).getTime() - Date.now();
+  if (diffMs <= 0) return "Expired";
+  const hrs = Math.floor(diffMs / 3600000);
+  const mins = Math.floor((diffMs % 3600000) / 60000);
+  return `${hrs}h ${mins}m left`;
+}
 
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
@@ -87,6 +121,15 @@ export default function AppPage() {
 
   // Edit Master Item Modal state
   const [editingItem, setEditingItem] = useState<MasterItem | null>(null);
+  const [snapshots, setSnapshots] = useState<PoSnapshot[]>([]);
+  const [previewSnapshot, setPreviewSnapshot] = useState<PoSnapshot | null>(null);
+
+  // Realtime live workspace state (visible to all users, highlighted for Super Admin)
+  const [liveUsers, setLiveUsers] = useState<LiveUserPresence[]>([]);
+  const [liveFeed, setLiveFeed] = useState<LiveActivityEvent[]>([]);
+  const [liveConnected, setLiveConnected] = useState(false);
+  const [lastLiveAction, setLastLiveAction] = useState("Viewing Dashboard");
+  const liveChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
 
   // Forms
   const [newDeptName, setNewDeptName] = useState("");
@@ -244,10 +287,231 @@ export default function AppPage() {
     if (lRes.data) setLogs(lRes.data);
     if (prRes.data) setAllProfiles(prRes.data as Profile[]);
 
+    // Load 24-hour PO snapshots (Supabase first, merged with any local fallback)
+    const nowIso = new Date().toISOString();
+    let dbSnaps: PoSnapshot[] = [];
+    const snapRes = await supabase
+      .from("po_snapshots")
+      .select("*")
+      .gt("expires_at", nowIso)
+      .order("created_at", { ascending: false })
+      .limit(100);
+    if (!snapRes.error && snapRes.data) {
+      dbSnaps = snapRes.data as PoSnapshot[];
+    }
+    try {
+      const rawLocal = localStorage.getItem(SNAPSHOT_LOCAL_KEY);
+      const localList: PoSnapshot[] = rawLocal ? JSON.parse(rawLocal) : [];
+      const activeLocal = localList.filter((s) => new Date(s.expires_at).getTime() > Date.now());
+      localStorage.setItem(SNAPSHOT_LOCAL_KEY, JSON.stringify(activeLocal.slice(0, 50)));
+      const seen = new Set(dbSnaps.map((s) => s.id));
+      const merged = [...dbSnaps, ...activeLocal.filter((s) => !seen.has(s.id))].sort(
+        (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+      setSnapshots(merged);
+    } catch {
+      setSnapshots(dbSnaps);
+    }
+
     if (userId) {
       const pRes = await supabase.from("profiles").select("*").eq("id", userId).single();
       if (pRes.data) setProfile(pRes.data as Profile);
     }
+  }
+
+  function broadcastActivity(action: string, details: string) {
+    setLastLiveAction(`${action}: ${details}`);
+    const ch = liveChannelRef.current;
+    if (!ch || !sessionEmail) return;
+    const event: LiveActivityEvent = {
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      actor: sessionEmail,
+      role: profile?.role || "planner",
+      action,
+      details,
+      time: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+    };
+    setLiveFeed((prev) => [event, ...prev].slice(0, 40));
+    ch.send({
+      type: "broadcast",
+      event: "live_activity",
+      payload: event,
+    });
+  }
+
+  // Subscribe to Supabase Realtime (Presence + Live Broadcast + Postgres DB Sync)
+  useEffect(() => {
+    if (!sessionEmail) {
+      setLiveUsers([]);
+      setLiveConnected(false);
+      return;
+    }
+
+    const channel = supabase.channel("bakery_live_workspace", {
+      config: { presence: { key: sessionEmail } },
+    });
+
+    channel
+      .on("presence", { event: "sync" }, () => {
+        const state = channel.presenceState<LiveUserPresence>();
+        const users: LiveUserPresence[] = [];
+        Object.values(state).forEach((entries) => {
+          if (entries && entries[0]) users.push(entries[0]);
+        });
+        users.sort((a, b) => a.email.localeCompare(b.email));
+        setLiveUsers(users);
+      })
+      .on("broadcast", { event: "live_activity" }, ({ payload }) => {
+        if (!payload) return;
+        const evt = payload as LiveActivityEvent;
+        setLiveFeed((prev) => {
+          if (prev.some((x) => x.id === evt.id)) return prev;
+          return [evt, ...prev].slice(0, 40);
+        });
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "items" }, () => {
+        loadAllData(profile?.id);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "departments" }, () => {
+        loadAllData(profile?.id);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "hamper_rules" }, () => {
+        loadAllData(profile?.id);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "daily_runs" }, () => {
+        loadAllData(profile?.id);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "audit_logs" }, () => {
+        loadAllData(profile?.id);
+      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "po_snapshots" }, () => {
+        loadAllData(profile?.id);
+      })
+      .subscribe(async (status) => {
+        if (status === "SUBSCRIBED") {
+          setLiveConnected(true);
+          await channel.track({
+            email: sessionEmail,
+            role: profile?.role || "planner",
+            tab,
+            lastAction: lastLiveAction,
+            updatedAt: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+            rawRowSum: result?.rawRowSum ?? 0,
+            dispatchQty: result?.dispatchRemovedQty ?? 0,
+            netPoQty: result?.netPoQty ?? 0,
+            isBalanced: result?.isBalanced ?? true,
+          });
+        } else if (status === "CLOSED" || status === "CHANNEL_ERROR") {
+          setLiveConnected(false);
+        }
+      });
+
+    liveChannelRef.current = channel;
+
+    return () => {
+      liveChannelRef.current = null;
+      supabase.removeChannel(channel);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionEmail, profile?.role]);
+
+  // Update presence whenever user switches tab, updates action, or draft totals change
+  useEffect(() => {
+    const ch = liveChannelRef.current;
+    if (!ch || !sessionEmail || !liveConnected) return;
+    ch.track({
+      email: sessionEmail,
+      role: profile?.role || "planner",
+      tab,
+      lastAction: lastLiveAction,
+      updatedAt: new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
+      rawRowSum: result?.rawRowSum ?? 0,
+      dispatchQty: result?.dispatchRemovedQty ?? 0,
+      netPoQty: result?.netPoQty ?? 0,
+      isBalanced: result?.isBalanced ?? true,
+    });
+  }, [tab, lastLiveAction, result?.rawRowSum, result?.dispatchRemovedQty, result?.netPoQty, result?.isBalanced, liveConnected, sessionEmail, profile?.role]);
+
+  async function savePoSnapshot(
+    action: PoSnapshot["action"],
+    note: string,
+    overrideRows?: RawParsedRow[],
+    overrideTempMappings?: Record<string, TempMapping>,
+    overrideDispatchOverrides?: Record<string, { qty?: number; includeInPo?: boolean; targetDept?: string }>
+  ) {
+    const snapRows = overrideRows ?? rawRows;
+    if (!snapRows.length) return;
+    const snapTemp = overrideTempMappings ?? tempMappings;
+    const snapDisp = overrideDispatchOverrides ?? dispatchOverrides;
+    const computed = processDistributionRows(
+      snapRows,
+      items,
+      departments,
+      hamperRules,
+      snapTemp,
+      snapDisp
+    );
+    const now = new Date();
+    const expires = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    const snapRecord = {
+      run_date: runDate,
+      action,
+      actor_email: sessionEmail || "unknown",
+      actor_role: profile?.role || "planner",
+      note,
+      raw_row_sum: computed.rawRowSum,
+      dispatch_qty: computed.dispatchRemovedQty,
+      net_po_qty: computed.netPoQty,
+      is_balanced: computed.isBalanced,
+      raw_rows: snapRows,
+      temp_mappings: snapTemp,
+      dispatch_overrides: snapDisp,
+      created_at: now.toISOString(),
+      expires_at: expires.toISOString(),
+    };
+
+    const { data, error } = await supabase.from("po_snapshots").insert(snapRecord).select().single();
+    const finalSnap: PoSnapshot = {
+      ...snapRecord,
+      id: data?.id || `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    };
+    if (error) {
+      // Still persist locally if SQL table hasn't been created yet
+      try {
+        const rawLocal = localStorage.getItem(SNAPSHOT_LOCAL_KEY);
+        const list: PoSnapshot[] = rawLocal ? JSON.parse(rawLocal) : [];
+        const active = [finalSnap, ...list].filter((s) => new Date(s.expires_at).getTime() > Date.now()).slice(0, 50);
+        localStorage.setItem(SNAPSHOT_LOCAL_KEY, JSON.stringify(active));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setSnapshots((prev) => [finalSnap, ...prev.filter((s) => s.id !== finalSnap.id)].slice(0, 100));
+  }
+
+  async function handleRollbackSnapshot(snap: PoSnapshot) {
+    if (!confirm(`Rollback to this version from ${new Date(snap.created_at).toLocaleString("en-IN")} (${snap.action} by ${snap.actor_email})?`)) {
+      return;
+    }
+    setRunDate(snap.run_date);
+    setRawRows(snap.raw_rows || []);
+    setTempMappings(snap.temp_mappings || {});
+    setDispatchOverrides(snap.dispatch_overrides || {});
+    setStatusMsg(
+      `Rolled back to snapshot (${snap.action}) from ${new Date(snap.created_at).toLocaleTimeString("en-IN")} by ${snap.actor_email}.`
+    );
+    broadcastActivity(
+      "Rollback Restore",
+      `Restored ${snap.run_date} (${snap.action}) | Net PO: ${snap.net_po_qty}`
+    );
+    await savePoSnapshot(
+      "ROLLBACK_RESTORE",
+      `Restored snapshot from ${new Date(snap.created_at).toLocaleTimeString("en-IN")} (${snap.actor_email})`,
+      snap.raw_rows || [],
+      snap.temp_mappings || {},
+      snap.dispatch_overrides || {}
+    );
+    setTab("export");
   }
 
   async function handleLogin(e: React.FormEvent) {
@@ -261,13 +525,15 @@ export default function AppPage() {
     await supabase.auth.signOut();
   }
 
-  function handleResetImport() {
-    if (!confirm("Clear today's imported distribution plan and reset?")) return;
+  async function handleResetImport() {
+    if (!confirm("Clear today's imported distribution plan and reset? (A 24-hour backup will be saved for Super Admin.)")) return;
+    await savePoSnapshot("RESET_DELETE", `Deleted/reset draft (${rawRows.length} items)`);
     setRawRows([]);
     setTempMappings({});
     setDispatchOverrides({});
     localStorage.removeItem(`${STORAGE_KEY_PREFIX}${todayStr()}`);
     setStatusMsg("Daily import cleared. Ready for a fresh upload.");
+    broadcastActivity("Reset Import", "Cleared today's draft import");
   }
 
   const unmappedRows = useMemo(() => {
@@ -307,6 +573,8 @@ export default function AppPage() {
       setShowUnmappedModal(true);
     }
     setStatusMsg(`Imported ${parsed.length} items (Total & "All groups" summary rows removed).`);
+    broadcastActivity("Excel Upload", `Uploaded ${file.name} (${parsed.length} items)`);
+    await savePoSnapshot("UPLOAD", `Uploaded ${file.name} (${parsed.length} items)`, parsed, {}, {});
     e.target.value = "";
   }
 
@@ -349,6 +617,7 @@ export default function AppPage() {
     }
     setEditingItem(null);
     setStatusMsg(`Updated item "${editingItem.name}".`);
+    broadcastActivity("Edit Item", `Updated "${editingItem.name}" (${editingItem.category})`);
     await loadAllData(profile?.id);
   }
 
@@ -415,6 +684,8 @@ export default function AppPage() {
     setStatusMsg(
       `"${itemName}" permanently removed from Dispatch and added to ${targetDeptName} (${category.trim() || "Other"}).`
     );
+    broadcastActivity("Moved from Dispatch", `"${itemName}" -> ${targetDeptName} (${category.trim() || "Other"})`);
+    await savePoSnapshot("DISPATCH_MOVE", `Moved "${itemName}" to ${targetDeptName} (${category.trim() || "Other"})`);
     await loadAllData(profile?.id);
   }
 
@@ -480,6 +751,8 @@ export default function AppPage() {
     });
 
     setStatusMsg(`Date ${runDate} finalized and LOCKED.`);
+    broadcastActivity("Finalize PO", `Locked ${runDate} | Net PO: ${result.netPoQty}`);
+    await savePoSnapshot("FINALIZE_LOCK", `Finalized & Locked ${runDate} (Net PO: ${result.netPoQty})`);
     await loadAllData(profile?.id);
   }
 
@@ -799,9 +1072,21 @@ export default function AppPage() {
         <div className="p-5 border-b border-slate-200">
           <h2 className="font-bold text-slate-900">Bakery PO App</h2>
           <p className="text-xs text-slate-500 truncate mt-1">{sessionEmail}</p>
-          <span className="mt-2 inline-block rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium uppercase text-slate-700">
-            Role: {profile?.role || "planner"}
-          </span>
+          <div className="mt-2 flex items-center gap-2 flex-wrap">
+            <span className="inline-block rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium uppercase text-slate-700">
+              Role: {profile?.role || "planner"}
+            </span>
+            <span
+              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold ${
+                liveConnected
+                  ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                  : "bg-slate-100 text-slate-500"
+              }`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${liveConnected ? "bg-emerald-500 animate-pulse" : "bg-slate-400"}`} />
+              {liveUsers.length || 1} Live
+            </span>
+          </div>
         </div>
         <nav className="flex-1 p-3 space-y-1">
           {allowedNav.map((n) => (
@@ -876,6 +1161,87 @@ export default function AppPage() {
                 Dispatch Items: <b>{items.filter((i) => i.is_dispatch).length}</b> · Hamper Rules:{" "}
                 <b>{hamperRules.length}</b>
               </p>
+            </div>
+
+            {/* LIVE TEAM MONITOR (Visible on all IDs, highlighted for Super Admin) */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className={`rounded-xl bg-white p-5 border ${isSuperAdmin ? "border-emerald-300 ring-1 ring-emerald-100" : "border-slate-200"}`}>
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="font-semibold flex items-center gap-2 text-sm">
+                    <Radio size={16} className={liveConnected ? "text-emerald-600 animate-pulse" : "text-slate-400"} />
+                    Live Team Workspace ({liveUsers.length} Online)
+                  </h3>
+                  {isSuperAdmin && (
+                    <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-800">
+                      Super Admin Monitor
+                    </span>
+                  )}
+                </div>
+                <div className="space-y-2 max-h-64 overflow-auto">
+                  {liveUsers.map((u) => (
+                    <div
+                      key={u.email}
+                      className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-slate-900">
+                          {u.email}
+                          <span className="ml-2 rounded bg-white border px-1.5 py-0.5 text-[10px] uppercase text-slate-600">
+                            {u.role}
+                          </span>
+                        </span>
+                        <span className="text-[11px] text-slate-500">
+                          Tab: <b className="uppercase">{u.tab}</b> · {u.updatedAt}
+                        </span>
+                      </div>
+                      <p className="text-slate-600 truncate">Last: {u.lastAction}</p>
+                      {(u.rawRowSum ?? 0) > 0 && (
+                        <div className="flex flex-wrap gap-3 pt-1 text-[11px]">
+                          <span>Row Sum: <b>{u.rawRowSum}</b></span>
+                          <span className="text-amber-700">Dispatch: <b>{u.dispatchQty}</b></span>
+                          <span className="text-emerald-700">Net PO: <b>{u.netPoQty}</b></span>
+                          <span className={u.isBalanced ? "text-emerald-700 font-semibold" : "text-red-600 font-semibold"}>
+                            {u.isBalanced ? "✅ Balanced" : "⚠️ Mismatch"}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {liveUsers.length === 0 && (
+                    <p className="text-xs text-slate-400">Connecting to live workspace...</p>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-white p-5 border border-slate-200">
+                <h3 className="font-semibold flex items-center gap-2 text-sm mb-3">
+                  <Activity size={16} className="text-blue-600" />
+                  Live Activity Feed (Real-Time)
+                </h3>
+                <div className="space-y-2 max-h-64 overflow-auto">
+                  {liveFeed.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between text-[11px] text-slate-500">
+                        <span className="font-semibold text-slate-800">
+                          {ev.actor} <span className="uppercase text-[10px]">({ev.role})</span>
+                        </span>
+                        <span>{ev.time}</span>
+                      </div>
+                      <p className="mt-0.5 text-slate-700">
+                        <b>{ev.action}:</b> {ev.details}
+                      </p>
+                    </div>
+                  ))}
+                  {liveFeed.length === 0 && (
+                    <p className="text-xs text-slate-400">
+                      Jab koi bhi user Excel upload, edit, mapping, move ya export karega to yahan live dikhega.
+                    </p>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -1035,6 +1401,7 @@ export default function AppPage() {
                     includeDispatch ? result.dispatchLines : [],
                     runDate
                   );
+                  broadcastActivity("PO Export", `Downloaded POs: ${deptsToDownload.join(", ")}${includeDispatch ? ", Dispatch" : ""}`);
                 }}
                 className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white disabled:opacity-40"
               >
@@ -1671,6 +2038,101 @@ export default function AppPage() {
         {tab === "history" && (
           <div className="space-y-6">
             <h1 className="text-2xl font-bold">History & Audit Logs</h1>
+
+            {isAdmin && (
+              <div className="rounded-xl bg-white border border-purple-200 ring-1 ring-purple-100 p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-bold text-sm text-purple-900 flex items-center gap-2">
+                      24-Hour Deleted &amp; Modified PO Vault ({snapshots.length} saved)
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Team jitni baar bhi PO upload, edit, delete/reset ya finalize karegi, sabhi versions 24 ghante tak yahan safe rahenge. Aap Preview ya Rollback kar sakte hain.
+                    </p>
+                  </div>
+                  <span className="rounded bg-purple-100 px-2.5 py-1 text-[10px] font-bold uppercase text-purple-800">
+                    Super Admin / Admin Rollback
+                  </span>
+                </div>
+                <div className="overflow-auto max-h-80">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-purple-50 text-purple-900">
+                      <tr>
+                        <th className="p-2">Time</th>
+                        <th className="p-2">User</th>
+                        <th className="p-2">Action</th>
+                        <th className="p-2">Date</th>
+                        <th className="p-2">Row Sum</th>
+                        <th className="p-2">Dispatch</th>
+                        <th className="p-2">Net PO</th>
+                        <th className="p-2">Expiry</th>
+                        <th className="p-2">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {snapshots.map((s) => (
+                        <tr key={s.id} className="border-t">
+                          <td className="p-2 whitespace-nowrap">
+                            {new Date(s.created_at).toLocaleTimeString("en-IN", {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </td>
+                          <td className="p-2">
+                            <span className="font-medium">{s.actor_email}</span>
+                            <div className="text-[10px] uppercase text-slate-400">{s.actor_role}</div>
+                          </td>
+                          <td className="p-2">
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                s.action === "RESET_DELETE"
+                                  ? "bg-red-100 text-red-700"
+                                  : s.action === "FINALIZE_LOCK"
+                                  ? "bg-emerald-100 text-emerald-700"
+                                  : s.action === "ROLLBACK_RESTORE"
+                                  ? "bg-purple-100 text-purple-700"
+                                  : "bg-blue-100 text-blue-700"
+                              }`}
+                            >
+                              {s.action}
+                            </span>
+                            {s.note && <div className="text-[10px] text-slate-500 mt-0.5">{s.note}</div>}
+                          </td>
+                          <td className="p-2 whitespace-nowrap">{s.run_date}</td>
+                          <td className="p-2">{s.raw_row_sum}</td>
+                          <td className="p-2 text-amber-700">{s.dispatch_qty}</td>
+                          <td className="p-2 font-bold text-emerald-700">{s.net_po_qty}</td>
+                          <td className="p-2 whitespace-nowrap text-slate-500">
+                            {formatTimeLeft(s.expires_at)}
+                          </td>
+                          <td className="p-2 whitespace-nowrap flex items-center gap-1.5">
+                            <button
+                              onClick={() => setPreviewSnapshot(s)}
+                              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                            >
+                              <Eye size={12} /> View
+                            </button>
+                            <button
+                              onClick={() => handleRollbackSnapshot(s)}
+                              className="inline-flex items-center gap-1 rounded bg-purple-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-purple-700"
+                            >
+                              <RotateCcw size={12} /> Rollback
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {snapshots.length === 0 && (
+                        <tr>
+                          <td colSpan={9} className="p-4 text-center text-slate-400">
+                            Last 24 hours me abhi koi PO snapshot save nahi hua hai.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
             <div className="rounded-xl bg-white border border-slate-200 overflow-auto">
               <table className="w-full text-sm text-left">
                 <thead className="bg-slate-50">
@@ -1719,6 +2181,77 @@ export default function AppPage() {
           </div>
         )}
       </main>
+
+      {/* SNAPSHOT PREVIEW MODAL */}
+      {previewSnapshot && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="w-full max-w-2xl max-h-[85vh] overflow-auto rounded-2xl bg-white p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold">PO Snapshot Preview ({previewSnapshot.action})</h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  By <b>{previewSnapshot.actor_email}</b> · Date: <b>{previewSnapshot.run_date}</b> ·{" "}
+                  {new Date(previewSnapshot.created_at).toLocaleString("en-IN")} ·{" "}
+                  <span className="text-purple-700 font-semibold">{formatTimeLeft(previewSnapshot.expires_at)}</span>
+                </p>
+              </div>
+              <button
+                onClick={() => setPreviewSnapshot(null)}
+                className="text-xs text-slate-500 hover:text-slate-900 font-semibold"
+              >
+                Close
+              </button>
+            </div>
+            <div className="grid grid-cols-3 gap-3 text-xs">
+              <div className="rounded-lg bg-slate-50 border p-3">
+                Row Sum: <b>{previewSnapshot.raw_row_sum}</b>
+              </div>
+              <div className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-amber-800">
+                Dispatch: <b>{previewSnapshot.dispatch_qty}</b>
+              </div>
+              <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-emerald-800">
+                Net PO: <b>{previewSnapshot.net_po_qty}</b>
+              </div>
+            </div>
+            <div className="max-h-72 overflow-auto border rounded-lg">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-slate-50 sticky top-0">
+                  <tr>
+                    <th className="p-2">Item Name</th>
+                    <th className="p-2">Raw Qty</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(previewSnapshot.raw_rows || []).map((r, i) => (
+                    <tr key={i} className="border-t">
+                      <td className="p-2">{r.itemName}</td>
+                      <td className="p-2 font-medium">{r.qty}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setPreviewSnapshot(null)}
+                className="rounded-lg border px-4 py-2 text-xs font-semibold"
+              >
+                Close
+              </button>
+              <button
+                onClick={() => {
+                  const target = previewSnapshot;
+                  setPreviewSnapshot(null);
+                  handleRollbackSnapshot(target);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-4 py-2 text-xs font-semibold text-white hover:bg-purple-700"
+              >
+                <RotateCcw size={13} /> Rollback &amp; Restore This Version
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MOVE DISPATCH ITEM TO DEPARTMENT PERMANENTLY MODAL */}
       {movingDispatchItem && (

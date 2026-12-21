@@ -140,3 +140,28 @@ create policy "auth_all_hamper_rules" on public.hamper_rules for all to authenti
 create policy "auth_all_daily_runs" on public.daily_runs for all to authenticated using (true) with check (true);
 create policy "auth_all_daily_run_lines" on public.daily_run_lines for all to authenticated using (true) with check (true);
 create policy "auth_all_audit_logs" on public.audit_logs for all to authenticated using (true) with check (true);
+
+-- 24-Hour PO Snapshot Vault (saves every upload, reset/delete, move, finalize & rollback for 24 hours)
+create table if not exists public.po_snapshots (
+  id uuid primary key default gen_random_uuid(),
+  run_date date not null,
+  action text not null,
+  actor_email text not null,
+  actor_role text not null default 'planner',
+  note text,
+  raw_row_sum numeric not null default 0,
+  dispatch_qty numeric not null default 0,
+  net_po_qty numeric not null default 0,
+  is_balanced boolean not null default true,
+  raw_rows jsonb not null default '[]'::jsonb,
+  temp_mappings jsonb not null default '{}'::jsonb,
+  dispatch_overrides jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null default (now() + interval '24 hours')
+);
+
+create index if not exists idx_po_snapshots_expires_at on public.po_snapshots (expires_at desc);
+
+alter table public.po_snapshots enable row level security;
+drop policy if exists "auth_all_po_snapshots" on public.po_snapshots;
+create policy "auth_all_po_snapshots" on public.po_snapshots for all to authenticated using (true) with check (true);

@@ -124,3 +124,21 @@ export interface AuditLog {
   details: string | null;
   created_at: string;
 }
+
+export interface PoSnapshot {
+  id: string;
+  run_date: string;
+  action: "UPLOAD" | "RESET_DELETE" | "FINALIZE_LOCK" | "DISPATCH_MOVE" | "ROLLBACK_RESTORE" | string;
+  actor_email: string;
+  actor_role: string;
+  note: string | null;
+  raw_row_sum: number;
+  dispatch_qty: number;
+  net_po_qty: number;
+  is_balanced: boolean;
+  raw_rows: RawParsedRow[];
+  temp_mappings: Record<string, TempMapping>;
+  dispatch_overrides: Record<string, { qty?: number; includeInPo?: boolean; targetDept?: string }>;
+  created_at: string;
+  expires_at: string;
+}
