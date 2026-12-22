@@ -24,7 +24,7 @@ export interface AppShellProps {
 
 export function AppShell({
   brandTitle = "Production Planner",
-  brandSubtitle = "Bakery Operations",
+  brandSubtitle = "Operations & Kitchen POs",
   navItems,
   activeTab,
   onSelectTab,
@@ -38,7 +38,7 @@ export function AppShell({
 
   const sidebarContent = (
     <div className="flex h-full flex-col bg-white dark:bg-neutral-900">
-      {/* Top Brand Header (fixed inside sidebar) */}
+      {/* Top Brand Header (sidebar ke top par locked) */}
       <div className="flex shrink-0 items-center justify-between border-b border-[#ece4d8] px-4 py-4 dark:border-neutral-800">
         <div className="min-w-0">
           <p className="truncate text-base font-bold tracking-tight text-neutral-900 dark:text-neutral-100">
@@ -58,7 +58,7 @@ export function AppShell({
         </button>
       </div>
 
-      {/* Navigation Tabs (scrolls independently if list gets long) */}
+      {/* Navigation Tabs (sirf agar tabs zyada hon toh ye scroll honge) */}
       <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-3">
         {navItems.map((item) => {
           const isActive = item.id === activeTab;
@@ -96,7 +96,7 @@ export function AppShell({
         })}
       </nav>
 
-      {/* Bottom Profile + Logout (frozen at bottom of sidebar) */}
+      {/* Bottom Profile + Logout (sidebar ke bottom par locked) */}
       <div className="shrink-0 border-t border-[#ece4d8] p-4 dark:border-neutral-800">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-[#dfd5c7] bg-[#f1eae0] text-sm font-bold text-neutral-900 dark:border-neutral-700 dark:bg-neutral-700 dark:text-white">
@@ -127,8 +127,7 @@ export function AppShell({
   );
 
   return (
-    /* h-screen + overflow-hidden keeps sidebar frozen; ONLY <main> scrolls */
-    <div className="flex h-screen w-full overflow-hidden bg-[#fbf8f3] dark:bg-neutral-950">
+    <div className="min-h-screen w-full bg-[#fbf8f3] dark:bg-neutral-950">
       {/* Mobile overlay */}
       {mobileOpen && (
         <div
@@ -140,21 +139,21 @@ export function AppShell({
 
       {/* Mobile slide-over drawer */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 w-64 transform border-r border-[#ece4d8] transition-transform duration-200 lg:hidden dark:border-neutral-800 ${
+        className={`fixed inset-y-0 left-0 z-50 h-screen w-64 transform border-r border-[#ece4d8] transition-transform duration-200 lg:hidden dark:border-neutral-800 ${
           mobileOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
         {sidebarContent}
       </aside>
 
-      {/* Desktop frozen sidebar */}
-      <aside className="hidden h-full w-64 shrink-0 border-r border-[#ece4d8] lg:flex lg:flex-col dark:border-neutral-800">
+      {/* Desktop permanently frozen sidebar */}
+      <aside className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-40 lg:flex lg:h-screen lg:w-64 lg:flex-col lg:border-r lg:border-[#ece4d8] dark:lg:border-neutral-800">
         {sidebarContent}
       </aside>
 
-      {/* Right column: mobile top bar + independently scrolling main area */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex shrink-0 items-center justify-between border-b border-[#ece4d8] bg-white px-4 py-3 lg:hidden dark:border-neutral-800 dark:bg-neutral-900">
+      {/* Right column: offset by w-64 (ml-64) on desktop, scrolls freely */}
+      <div className="flex min-h-screen min-w-0 flex-col lg:ml-64">
+        <header className="sticky top-0 z-30 flex shrink-0 items-center justify-between border-b border-[#ece4d8] bg-white px-4 py-3 lg:hidden dark:border-neutral-800 dark:bg-neutral-900">
           <button
             type="button"
             onClick={() => setMobileOpen(true)}
@@ -169,7 +168,7 @@ export function AppShell({
           <div className="w-12" />
         </header>
 
-        <main className="min-w-0 flex-1 overflow-y-auto">
+        <main className="min-w-0 flex-1">
           {children}
         </main>
       </div>
