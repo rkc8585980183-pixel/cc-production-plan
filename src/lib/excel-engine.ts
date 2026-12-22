@@ -547,3 +547,46 @@ export async function parseHamperRulesExcel(file: File): Promise<BulkHamperRuleR
   }
   return result;
 }
+
+export function downloadDispatchTemplate() {
+  const rows = [
+    {
+      "Item Name": "Gift Hamper Box",
+      Category: "Hamper Items",
+      Unit: "Piece",
+    },
+    {
+      "Item Name": "Candle Pack",
+      Category: "Accessories",
+      Unit: "Piece",
+    },
+  ];
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, "DispatchItems");
+  XLSX.writeFile(wb, "Dispatch_Items_Bulk_Template.xlsx");
+}
+
+export interface BulkDispatchItemRow {
+  name: string;
+  category: string;
+  unit: string;
+}
+
+export async function parseDispatchItemsExcel(file: File): Promise<BulkDispatchItemRow[]> {
+  const buffer = await file.arrayBuffer();
+  const wb = XLSX.read(buffer, { type: "array" });
+  const ws = wb.Sheets[wb.SheetNames[0]];
+  const rows: Record<string, unknown>[] = XLSX.utils.sheet_to_json(ws, { defval: "" });
+  const result: BulkDispatchItemRow[] = [];
+  for (const r of rows) {
+    const name = String(
+      r["Item Name"] ?? r["Name"] ?? r["item_name"] ?? r["name"] ?? r["Dispatch Item"] ?? ""
+    ).trim();
+    if (!name) continue;
+    const category = String(r["Category"] ?? r["category"] ?? "Dispatch").trim() || "Dispatch";
+    const unit = String(r["Unit"] ?? r["unit"] ?? "Piece").trim() || "Piece";
+    result.push({ name, category, unit });
+  }
+  return result;
+}

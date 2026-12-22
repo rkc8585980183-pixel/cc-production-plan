@@ -51,6 +51,7 @@ import {
 } from "@/lib/types";
 import {
   downloadDepartmentsTemplate,
+  downloadDispatchTemplate,
   downloadHamperRulesTemplate,
   downloadItemsTemplate,
   exportAllDepartmentsExcel,
@@ -58,6 +59,7 @@ import {
   findFuzzyMatches,
   normalizeName,
   parseDepartmentsExcel,
+  parseDispatchItemsExcel,
   parseDistributionExcel,
   parseHamperRulesExcel,
   parseItemsExcel,
@@ -158,6 +160,12 @@ export default function AppPage() {
     unit: "Piece",
     is_dispatch: false,
   });
+  const [dispatchItemForm, setDispatchItemForm] = useState({
+    name: "",
+    category: "Dispatch",
+    unit: "Piece",
+  });
+  const [dispatchListSearch, setDispatchListSearch] = useState("");
   const [hamperForm, setHamperForm] = useState({
     parent_item_id: "",
     component_item_id: "",
@@ -975,6 +983,59 @@ export default function AppPage() {
     e.target.value = "";
   }
 
+  async function handleAddDispatchItem(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanName = dispatchItemForm.name.trim();
+    if (!cleanName) return;
+    const { error } = await supabase.from("items").upsert(
+      {
+        name: cleanName,
+        department_id: null,
+        category: dispatchItemForm.category.trim() || "Dispatch",
+        unit: dispatchItemForm.unit.trim() || "Piece",
+        is_dispatch: true,
+      },
+      { onConflict: "name" }
+    );
+    if (error) {
+      alert("Error saving dispatch item: " + error.message);
+      return;
+    }
+    setDispatchItemForm({ name: "", category: "Dispatch", unit: "Piece" });
+    setStatusMsg(`Added "${cleanName}" to Dispatch Item List (always excluded from PO).`);
+    broadcastActivity("Dispatch List", `Mapped "${cleanName}" to Dispatch`);
+    await loadAllData(profile?.id);
+  }
+
+  async function handleBulkDispatchItemsImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const rows = await parseDispatchItemsExcel(file);
+    if (!rows.length) {
+      alert("No valid dispatch item names found in Excel.");
+      e.target.value = "";
+      return;
+    }
+    const payload = rows.map((r) => ({
+      name: r.name,
+      department_id: null,
+      category: r.category,
+      unit: r.unit,
+      is_dispatch: true,
+    }));
+    const { error } = await supabase.from("items").upsert(payload, { onConflict: "name" });
+    if (error) {
+      alert("Bulk dispatch import failed: " + error.message);
+    } else {
+      setStatusMsg(
+        `Bulk mapped ${payload.length} item(s) to Dispatch Item List (always available in Dispatch & excluded from PO).`
+      );
+      broadcastActivity("Bulk Dispatch Import", `Mapped ${payload.length} dispatch item(s)`);
+    }
+    await loadAllData(profile?.id);
+    e.target.value = "";
+  }
+
   async function handleBulkHamperRulesImport(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1130,6 +1191,7 @@ export default function AppPage() {
       title: "MASTER DATA",
       items: [
         { id: "catalog", label: "Master Catalog", icon: <Database size={18} /> },
+        { id: "dispatch", label: "Dispatch Item List", icon: <Truck size={18} /> },
         { id: "hampers", label: "Hamper Rules", icon: <GitMerge size={18} /> },
       ],
     },
@@ -1157,6 +1219,7 @@ export default function AppPage() {
     import: { title: "Daily Import", subtitle: "Upload distribution Excel & reconcile totals" },
     export: { title: "PO Export", subtitle: "Department-wise PO preview & Excel downloads" },
     catalog: { title: "Master Catalog", subtitle: "Manage items, departments & dispatch mapping" },
+    dispatch: { title: "Dispatch Item List", subtitle: "Bulk-mapped items always kept in Dispatch & excluded from PO" },
     hampers: { title: "Hamper Rules", subtitle: "Auto-expand combo hampers into kitchen items" },
     departments: { title: "Departments", subtitle: "Configure bakery & production departments" },
     users: { title: "Users & Access", subtitle: "Manage team roles & tab permissions" },
@@ -1541,7 +1604,7 @@ export default function AppPage() {
                   </span>
                 </button>
                 <button
-                  onClick={() => setTab("export")}
+                  onClick={() => setTab("dispatch")}
                   className="rounded-xl px-4 py-3.5 pp-card flex items-center gap-3 text-left transition hover:opacity-90"
                 >
                   <Truck size={16} style={{ color: "var(--text-muted)" }} />
@@ -2267,6 +2330,228 @@ export default function AppPage() {
             </div>
           </div>
         )}
+
+        {/* DISPATCH ITEM LIST */}
+        {tab === "dispatch" && (() => {
+          const allDispatchItems = items.filter((it) => it.is_dispatch);
+          const q = dispatchListSearch.trim().toLowerCase();
+          const filteredDispatch = q
+            ? allDispatchItems.filter(
+                (it) =>
+                  it.name.toLowerCase().includes(q) ||
+                  it.category.toLowerCase().includes(q)
+              )
+            : allDispatchItems;
+          const distQtyByNorm = new Map<string, number>();
+          for (const r of rawRows) {
+            distQtyByNorm.set(
+              normalizeName(r.itemName),
+              (distQtyByNorm.get(normalizeName(r.itemName)) || 0) + r.qty
+            );
+          }
+
+          return (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-2xl font-bold">Dispatch Item List (Always Excluded from PO)</h1>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Yahan mapped sabhi items hamesha <b>Dispatch</b> mein rahenge aur Kitchen PO mein nahi aayenge.
+                  </p>
+                </div>
+                {!isViewer && (
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={downloadDispatchTemplate}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      <Download size={14} /> Download Template
+                    </button>
+                    <input
+                      type="file"
+                      accept=".xlsx,.xls"
+                      id="bulk-dispatch-upload"
+                      onChange={handleBulkDispatchItemsImport}
+                      className="hidden"
+                    />
+                    <label
+                      htmlFor="bulk-dispatch-upload"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-2 text-xs font-semibold text-white hover:bg-amber-700"
+                    >
+                      <Upload size={14} /> Bulk Upload Dispatch Excel
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {/* Totals Summary: Distribution vs Dispatch vs Others in PO */}
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                <div className="rounded-xl pp-card p-4">
+                  <p className="text-xs font-semibold text-slate-500">Mapped Dispatch Items</p>
+                  <p className="text-2xl font-extrabold mt-1 tabular-nums">{allDispatchItems.length}</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">Always in Dispatch</p>
+                </div>
+                <div className="rounded-xl pp-card p-4">
+                  <p className="text-xs font-semibold text-slate-500">Distribution Total Qty</p>
+                  <p className="text-2xl font-extrabold mt-1 tabular-nums">{result?.rawRowSum ?? 0}</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">From uploaded sheet</p>
+                </div>
+                <div className="rounded-xl bg-amber-50 border border-amber-200 p-4">
+                  <p className="text-xs font-semibold text-amber-800">Dispatch Qty (from Dist.)</p>
+                  <p className="text-2xl font-extrabold mt-1 tabular-nums text-amber-900">
+                    {result?.dispatchRemovedQty ?? 0}
+                  </p>
+                  <p className="text-[11px] text-amber-700 mt-0.5">
+                    {result?.dispatchLines.length ?? 0} active item(s) · Not in PO
+                  </p>
+                </div>
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-4">
+                  <p className="text-xs font-semibold text-emerald-800">Others Available in PO</p>
+                  <p className="text-2xl font-extrabold mt-1 tabular-nums text-emerald-900">
+                    {result?.netPoQty ?? 0}
+                  </p>
+                  <p className="text-[11px] text-emerald-700 mt-0.5">
+                    {result?.poLines.length ?? 0} PO item(s)
+                  </p>
+                </div>
+              </div>
+
+              {/* Add Single Dispatch Item */}
+              {!isViewer && (
+                <form
+                  onSubmit={handleAddDispatchItem}
+                  className="grid grid-cols-1 md:grid-cols-5 gap-2 rounded-xl pp-card p-4"
+                >
+                  <input
+                    placeholder="Dispatch Item Name"
+                    required
+                    value={dispatchItemForm.name}
+                    onChange={(e) =>
+                      setDispatchItemForm({ ...dispatchItemForm, name: e.target.value })
+                    }
+                    className="md:col-span-2 rounded-lg px-3 py-2 text-sm pp-input"
+                  />
+                  <input
+                    placeholder="Category (e.g. Hamper Items)"
+                    value={dispatchItemForm.category}
+                    onChange={(e) =>
+                      setDispatchItemForm({ ...dispatchItemForm, category: e.target.value })
+                    }
+                    className="rounded-lg px-3 py-2 text-sm pp-input"
+                  />
+                  <input
+                    placeholder="Unit (e.g. Piece)"
+                    value={dispatchItemForm.unit}
+                    onChange={(e) =>
+                      setDispatchItemForm({ ...dispatchItemForm, unit: e.target.value })
+                    }
+                    className="rounded-lg px-3 py-2 text-sm pp-input"
+                  />
+                  <button
+                    type="submit"
+                    className="inline-flex items-center justify-center gap-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white px-3 py-2 text-sm font-bold"
+                  >
+                    <Plus size={16} /> Add to Dispatch
+                  </button>
+                </form>
+              )}
+
+              {/* Search Bar */}
+              <div className="flex items-center justify-between gap-3">
+                <input
+                  type="text"
+                  placeholder="Search dispatch items by name or category..."
+                  value={dispatchListSearch}
+                  onChange={(e) => setDispatchListSearch(e.target.value)}
+                  className="w-full max-w-md rounded-lg px-3 py-2 text-sm pp-input"
+                />
+                <span className="text-xs font-semibold text-slate-500 whitespace-nowrap">
+                  Showing {filteredDispatch.length} of {allDispatchItems.length}
+                </span>
+              </div>
+
+              {/* Dispatch Item List Table */}
+              <div className="rounded-xl pp-card overflow-auto">
+                <table className="w-full text-sm text-left pp-table">
+                  <thead className="bg-amber-50">
+                    <tr>
+                      <th className="p-3">Item Name</th>
+                      <th className="p-3">Category</th>
+                      <th className="p-3">Unit</th>
+                      <th className="p-3">Today&apos;s Dist. Qty</th>
+                      <th className="p-3">PO Status</th>
+                      <th className="p-3">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredDispatch.map((it) => {
+                      const todayQty = distQtyByNorm.get(normalizeName(it.name)) ?? 0;
+                      return (
+                        <tr key={it.id} className="border-t border-[var(--border-color)]">
+                          <td className="p-3 font-medium">{it.name}</td>
+                          <td className="p-3">{it.category}</td>
+                          <td className="p-3">{it.unit}</td>
+                          <td className="p-3 font-bold tabular-nums text-amber-700">
+                            {todayQty > 0 ? todayQty : "-"}
+                          </td>
+                          <td className="p-3">
+                            <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">
+                              Always Dispatch (Not in PO)
+                            </span>
+                          </td>
+                          <td className="p-3 flex items-center gap-2">
+                            {!isViewer && (
+                              <button
+                                onClick={() => setEditingItem({ ...it })}
+                                className="text-blue-600 hover:text-blue-800"
+                                title="Edit item"
+                              >
+                                <Pencil size={15} />
+                              </button>
+                            )}
+                            {!isViewer && (
+                              <button
+                                onClick={() =>
+                                  setMovingDispatchItem({
+                                    itemName: it.name,
+                                    department_id: it.department_id || departments[0]?.id || "",
+                                    category: it.category || "Other",
+                                    unit: it.unit || "Piece",
+                                    qty: todayQty,
+                                  })
+                                }
+                                className="rounded bg-emerald-100 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-200"
+                              >
+                                Move to PO Dept
+                              </button>
+                            )}
+                            {isAdmin && (
+                              <button
+                                onClick={() => deleteItem(it.id)}
+                                className="text-red-500 hover:text-red-700"
+                                title="Delete item"
+                              >
+                                <Trash2 size={15} />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {filteredDispatch.length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="p-6 text-center text-slate-400 text-xs">
+                          No mapped dispatch items yet. Upload an Excel sheet or add items above.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* HAMPER RULES */}
         {tab === "hampers" && (

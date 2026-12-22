@@ -5,6 +5,7 @@ export type AppTab =
   | "import"
   | "export"
   | "catalog"
+  | "dispatch"
   | "hampers"
   | "departments"
   | "users"
@@ -15,6 +16,7 @@ export const ALL_TABS: { id: AppTab; label: string }[] = [
   { id: "import", label: "Daily Import" },
   { id: "export", label: "PO Export" },
   { id: "catalog", label: "Master Catalog" },
+  { id: "dispatch", label: "Dispatch Item List" },
   { id: "hampers", label: "Hamper Rules" },
   { id: "departments", label: "Departments" },
   { id: "users", label: "Users & Access" },
