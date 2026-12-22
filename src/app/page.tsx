@@ -1238,7 +1238,7 @@ export default function AppPage() {
   }));
 
   return (
-    <div className="flex min-h-screen" style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}>
+<div className="flex h-screen overflow-hidden" style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}>
       {/* Hidden Global Upload Input (accessible from top bar on any tab) */}
       <input
         ref={globalUploadRef}
